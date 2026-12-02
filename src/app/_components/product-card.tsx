@@ -58,18 +58,28 @@ export type StorefrontProductGroup = {
   variants: StorefrontProduct[]; // never empty
 };
 
-/** Variant label shared by the picker chips, the Select options and the
- * add-to-cart line name. */
+/** Variant label shared by the picker chips and the Select options — bare
+ * skuCode stands in for a missing item-group name. */
 function variantLabel(v: StorefrontProduct): string {
   return v.itemGroupName ?? v.skuCode ?? `SKU ${v.itemId}`;
 }
 
-/** Group card title — the item-level product name, else the first variant's
- * label fallback (never blank). */
+/** Legacy per-variant display title — `itemGroupName`, else a `SKU …` prefix
+ * (pre-group card copy). Used for the card title of single-variant groups,
+ * the thumbnail alt and the cart-line name. */
+function legacyVariantTitle(v: StorefrontProduct): string {
+  return v.itemGroupName ?? `SKU ${v.skuCode ?? v.itemId}`;
+}
+
+/** Group card title. Single-variant groups keep the pre-group per-variant
+ * expression (`itemGroupName ?? SKU …`): `groupByProduct` would otherwise
+ * degrade a legacy row (no product name, no group name) to `Item #<id>`.
+ * Multi-variant groups always carry a non-empty `group.productName`. */
 function groupTitle(group: StorefrontProductGroup): string {
-  const heading = group.productName.trim();
-  if (heading) return heading;
-  return variantLabel(group.variants[0]!);
+  if (group.variants.length === 1) {
+    return legacyVariantTitle(group.variants[0]!);
+  }
+  return group.productName;
 }
 
 type ProductCardProps = {
@@ -120,7 +130,7 @@ function ProductCard({ group }: ProductCardProps) {
       {
         sessionProductId: selected.id,
         itemId: selected.itemId,
-        name: variantLabel(selected),
+        name: legacyVariantTitle(selected),
         sku: selected.skuCode ?? "",
         price: selected.flashPrice,
         originalPrice: selected.originalPrice,
@@ -145,7 +155,7 @@ function ProductCard({ group }: ProductCardProps) {
       <div className="relative mb-3 flex aspect-square items-center justify-center overflow-hidden rounded-xl border border-neutral-200/80 bg-neutral-100">
         <ProductThumb
           src={selected.image}
-          alt={variantLabel(selected)}
+          alt={legacyVariantTitle(selected)}
           letter={variantLabel(selected).slice(0, 1).toUpperCase() ?? "?"}
         />
 
@@ -189,8 +199,13 @@ function ProductCard({ group }: ProductCardProps) {
       {showSelector && (
         <div className="mt-2.5">
           {showChips ? (
-            <div className="flex flex-wrap gap-1.5">
+            <div
+              role="group"
+              aria-label="Pilih varian"
+              className="flex flex-wrap gap-1.5"
+            >
               {group.variants.map((variant) => {
+                const label = variantLabel(variant);
                 const buyable = isVariantBuyable(variant);
                 const active = variant.id === selected.id;
                 return (
@@ -199,6 +214,9 @@ function ProductCard({ group }: ProductCardProps) {
                     type="button"
                     disabled={!buyable}
                     aria-pressed={active}
+                    aria-label={
+                      buyable ? undefined : `${label}, kuota habis`
+                    }
                     onClick={() => setSelectedId(variant.id)}
                     className={cn(
                       "rounded-full border px-2.5 py-1 text-[11px] font-semibold transition",
@@ -210,7 +228,7 @@ function ProductCard({ group }: ProductCardProps) {
                       !buyable && "cursor-not-allowed opacity-50 line-through",
                     )}
                   >
-                    {variantLabel(variant)}
+                    {label}
                   </button>
                 );
               })}
