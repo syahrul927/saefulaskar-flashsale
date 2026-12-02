@@ -640,7 +640,12 @@ function RosterTableRow({
           </div>
         )}
       </td>
-      {multiVariant ? null : (
+      {multiVariant ? (
+        /* 9-column grid is fixed (thead + header colSpan): a multi-variant
+           child moves its category/type to the group header, but a null cell
+           would shift every later column one slot left. Empty placeholder. */
+        <td className="px-3 py-3" aria-hidden="true" />
+      ) : (
         <td className="px-3 py-3">
           {canEdit ? (
             <CategorySelect row={row} product={product} options={options} />
@@ -1879,8 +1884,10 @@ function ProductPicker({
                   {groups.map((group) => {
                     if (group.variants.length === 1) {
                       // Single-variant groups render today's row — no header,
-                      // and category/type stay on the row.
-                      const v = group.variants[0];
+                      // and category/type stay on the row. A group always holds
+                      // ≥ 1 variant (groupByProduct only groups seen rows), so
+                      // the first variant is safe to trust here.
+                      const v = group.variants[0]!;
                       return (
                         <RosterTableRow
                           key={v.itemId}
@@ -1944,7 +1951,7 @@ function ProductPicker({
             <div className="dark:divide-border divide-y divide-neutral-100 md:hidden">
               {groups.map((group) => {
                 if (group.variants.length === 1) {
-                  const v = group.variants[0];
+                  const v = group.variants[0]!;
                   return (
                     <RosterCard
                       key={v.itemId}
