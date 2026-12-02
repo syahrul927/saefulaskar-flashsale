@@ -20,6 +20,8 @@ function dbRow(
     sessionId: "11111111-1111-1111-1111-111111111111",
     skuCode: `SKU-${overrides.itemId}`,
     itemGroupName: "Kuangyu Dream - SLA",
+    itemGroupId: null,
+    productName: null,
     jubelioStock: 3,
     imageUrl: null,
     originalPrice: 3700000,

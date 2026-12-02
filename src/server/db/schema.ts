@@ -128,6 +128,9 @@ export const sessionProducts = createTable(
     itemId: t.integer("item_id").notNull(),
     skuCode: t.text("sku_code"),
     itemGroupName: t.text("item_group_name"),
+    // Jubelio masters identity — null on legacy rows imported before mapping.
+    itemGroupId: t.integer("item_group_id"),
+    productName: t.text("product_name"),
     jubelioStock: t.integer("jubelio_stock").default(0).notNull(),
     // v2 `thumbnail` URL captured at import (snapshot, like jubelio_stock —
     // the customer surfaces render this; admin surfaces join v2 live).
@@ -145,6 +148,7 @@ export const sessionProducts = createTable(
   (t) => [
     unique().on(t.sessionId, t.itemId),
     index("session_product_session_id_idx").on(t.sessionId),
+    index("session_product_session_group_idx").on(t.sessionId, t.itemGroupId),
   ],
 );
 
