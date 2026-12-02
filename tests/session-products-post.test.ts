@@ -535,6 +535,52 @@ describe("POST /api/sessions/[id]/products", () => {
       );
     });
 
+    it("live add: a NULL-group legacy sibling counts toward the group type", async () => {
+      // Task 8 Important 1 — a legacy sibling stored with NULL
+      // `item_group_id` takes the `unhide_only` path on a live re-add, so it
+      // used to be invisible to the type derivation (built from imported rows
+      // only, and run before the unhide metadata write) — a 2-variant group
+      // could come back `single`.
+      state.sessionRows = [{ id: "live-session", status: "ACTIVE" }];
+      state.existingRows = [
+        {
+          itemId: 10,
+          hidden: true,
+          sessionQuota: 5,
+          flashPrice: 1000,
+          minOrder: 2,
+          category: "kabel",
+        },
+      ];
+      vi.mocked(getStockMap).mockResolvedValue(
+        new Map([[11, { available: 5, image: null }]]),
+      );
+      await POST(
+        postRequest([
+          item(10, { itemGroupId: 1868, productName: "Kabel" }),
+          item(11, { itemGroupId: 1868, productName: "Kabel" }),
+        ]),
+        { params: Promise.resolve({ id: "live-session" }) },
+      );
+      // The new row inserts `variable` — item 10's unhide path counts as a
+      // batch member even though its stored row still had no group id yet.
+      expect(state.inserted[0]).toMatchObject({ itemId: 11, type: "variable" });
+      // The unhide write commits the group metadata (the NULL row's entry into
+      // the group)…
+      expect(state.updated).toContainEqual({
+        hidden: false,
+        itemGroupId: 1868,
+        productName: "Kabel",
+      });
+      // …and the `type = "variable"` upgrade runs AFTER it, so 10 is upgraded
+      // too. The mock records update patches in call order (`state.updated`),
+      // so the sequence is observable.
+      const unhideAt = state.updated.findIndex((u) => "hidden" in u);
+      const upgradeAt = state.updated.findIndex((u) => "type" in u);
+      expect(unhideAt).toBeGreaterThanOrEqual(0);
+      expect(upgradeAt).toBeGreaterThan(unhideAt);
+    });
+
     it("imports a zero-stock numbered variant with quota 0", async () => {
       vi.mocked(getStockMap).mockResolvedValue(
         new Map([[41, { available: 0, image: null }]]),

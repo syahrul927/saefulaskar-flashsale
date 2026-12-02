@@ -1755,6 +1755,19 @@ function ProductPicker({
       }
       if (!res.ok || !data?.ok) return { ok: false };
       setProducts((prev) => prev.filter((p) => p.itemId !== itemId));
+      // A removed row must not linger in the draft/failed sets: `hasInvalidDraft`
+      // iterates the whole draft map, so a stale entry would keep the Save bar
+      // disabled (blocked forever) for a row that no longer exists.
+      setDrafts((prev) => {
+        const copy = new Map(prev);
+        copy.delete(itemId);
+        return copy;
+      });
+      setFailedItems((prev) => {
+        const copy = new Set(prev);
+        copy.delete(itemId);
+        return copy;
+      });
       return { ok: true };
     } catch {
       return { ok: false };

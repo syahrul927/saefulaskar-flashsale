@@ -261,9 +261,14 @@ export async function POST(
     // ({itemId, itemGroupId}) and only runs when the batch carries group ids;
     // legacy batches keep the single-read shape.
     const importedItems = importedRows.map(({ input }) => input);
+    // Group members span BOTH write paths: an item re-added to a LIVE session
+    // takes the `unhide_only` path, so a legacy sibling whose stored row still
+    // has NULL `item_group_id` would be invisible to the derivation read (its
+    // group metadata only lands in the unhide write below) — and a 2-variant
+    // group could be typed `single`.
     const groupIds = Array.from(
       new Set(
-        importedItems
+        [...importedItems, ...unhideItems]
           .map((input) => input.itemGroupId)
           .filter((groupId): groupId is number => groupId != null),
       ),
@@ -289,7 +294,7 @@ export async function POST(
         members.add(row.itemId);
         groupMemberIds.set(row.itemGroupId, members);
       }
-      for (const input of importedItems) {
+      for (const input of [...importedItems, ...unhideItems]) {
         if (input.itemGroupId == null) continue;
         const members =
           groupMemberIds.get(input.itemGroupId) ?? new Set<number>();
@@ -350,30 +355,6 @@ export async function POST(
       ),
     ).then((results) => results.flat());
 
-    // Task 5 — a group that now holds more than one item_id is `variable`:
-    // upgrade the still-`single` members (this batch's rows were already typed
-    // by `groupTypeFor`, so this reaches the stored siblings). The
-    // `type = "single"` guard keeps explicit `variable` rows and `bundle` rows
-    // untouched.
-    const variableGroupIds = Array.from(groupMemberIds.entries())
-      .filter(([, members]) => members.size > 1)
-      .map(([groupId]) => groupId);
-    await Promise.all(
-      variableGroupIds.map((groupId) =>
-        db
-          .update(sessionProducts)
-          .set({ type: "variable" })
-          .where(
-            and(
-              eq(sessionProducts.sessionId, id),
-              eq(sessionProducts.itemGroupId, groupId),
-              eq(sessionProducts.type, "single"),
-            ),
-          )
-          .returning(),
-      ),
-    );
-
     // `"unhide_only"` rows (design Ruling 1): one flag write per re-added item
     // — plus the group metadata the picker carried, so a live re-add can attach
     // the group it set up this batch, and nothing else (the live session's
@@ -408,6 +389,33 @@ export async function POST(
             )
           ).flat()
         : [];
+
+    // Task 5 — a group that now holds more than one item_id is `variable`:
+    // upgrade the still-`single` members (this batch's rows were already typed
+    // by `groupTypeFor` as they insert, so this reaches the stored siblings).
+    // The pass runs AFTER the unhide writes: a legacy sibling only becomes a
+    // group member when the unhide metadata write attaches `item_group_id` —
+    // upgrading before it would leave that row `single` forever. The
+    // `type = "single"` guard keeps explicit `variable` rows and `bundle` rows
+    // untouched.
+    const variableGroupIds = Array.from(groupMemberIds.entries())
+      .filter(([, members]) => members.size > 1)
+      .map(([groupId]) => groupId);
+    await Promise.all(
+      variableGroupIds.map((groupId) =>
+        db
+          .update(sessionProducts)
+          .set({ type: "variable" })
+          .where(
+            and(
+              eq(sessionProducts.sessionId, id),
+              eq(sessionProducts.itemGroupId, groupId),
+              eq(sessionProducts.type, "single"),
+            ),
+          )
+          .returning(),
+      ),
+    );
 
     created = [...imported, ...unhidden];
   } catch (e) {

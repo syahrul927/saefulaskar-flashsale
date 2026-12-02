@@ -187,9 +187,12 @@ function ProductCard({ group }: ProductCardProps) {
             {selected.skuCode ?? "—"}
           </span>
         </span>
-        {selected.type !== "single" && (
+        {/* Group-wide badge reads the FIRST variant's type — even when the
+            selected chip is a sibling, the card speaks for the group (same
+            source as the category pill). */}
+        {first.type !== "single" && (
           <span className="rounded-md border border-neutral-200 bg-neutral-100 px-1.5 font-mono text-[9px] font-bold uppercase text-neutral-600 dark:border-border dark:bg-neutral-900 dark:text-neutral-300">
-            {PRODUCT_TYPE_LABELS[selected.type]}
+            {PRODUCT_TYPE_LABELS[first.type]}
           </span>
         )}
       </div>
