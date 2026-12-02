@@ -1259,6 +1259,10 @@ function ProductPicker({
   /** Batch save in flight — disables the Save bar and every row's inputs. */
   const [savingAll, setSavingAll] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  /** Set when a DELETE row answers 401: the batch is signing out, so the
+   * aggregating un-add caller skips its failure toast ("coba lagi" is wrong
+   * copy for an expired token). Reset on remount after the sign-out. */
+  const expiredRef = useRef(false);
   const signOutOnExpiry = useSessionExpiry();
   const router = useRouter();
 
@@ -1545,11 +1549,25 @@ function ProductPicker({
   /** The SCHEDULED `✓ Ditambah` side of the picker toggle: un-adds every
    * variant of the group through the roster DELETE (which 409s once the
    * session is live — live never deletes; hiding is the roster eye's job and
-   * the button is disabled there). */
+   * the button is disabled there). One aggregate toast for the whole batch,
+   * not one per variant: `remove` returns per-row results without toasting. */
   async function unaddGroup(group: ProductGroup<SearchResult>) {
     setBusyGroup(group.key);
     try {
-      await Promise.all(group.variants.map((v) => remove(v.itemId)));
+      const results = await Promise.all(
+        group.variants.map((v) => remove(v.itemId)),
+      );
+      // A 401 batch already signed out and is navigating away — stay silent
+      // there instead of stacking a failure toast on the sign-out.
+      if (expiredRef.current) return;
+      const removed = results.filter((r) => r.ok).length;
+      if (removed === results.length) {
+        toast.success(`${removed} produk dihapus.`);
+      } else {
+        toast.error(
+          `${results.length - removed} produk gagal dihapus — coba lagi.`,
+        );
+      }
     } finally {
       setBusyGroup(null);
     }
@@ -1717,7 +1735,7 @@ function ProductPicker({
     }
   }
 
-  async function remove(itemId: number) {
+  async function remove(itemId: number): Promise<{ ok: boolean }> {
     try {
       const res = await fetch(`/api/sessions/${sessionId}/products/${itemId}`, {
         method: "DELETE",
@@ -1729,18 +1747,17 @@ function ProductPicker({
       if (res.status === 401) {
         // Same routing as every other fetch in this island: a 401 is token
         // expiry, not a failed delete — sign out instead of toasting a raw
-        // failure the admin cannot act on.
+        // failure the admin cannot act on. `expiredRef` tells the aggregating
+        // caller to skip its batch failure toast.
+        expiredRef.current = true;
         await signOutOnExpiry();
-        return;
+        return { ok: false };
       }
-      if (!res.ok || !data?.ok) {
-        toast.error(data?.error ?? "Gagal menghapus produk.");
-        return;
-      }
+      if (!res.ok || !data?.ok) return { ok: false };
       setProducts((prev) => prev.filter((p) => p.itemId !== itemId));
-      toast.success("Produk dihapus.");
+      return { ok: true };
     } catch {
-      toast.error("Terjadi kesalahan, coba lagi.");
+      return { ok: false };
     }
   }
 
