@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  canAddRow,
   canSaveRow,
   categoryText,
   dirtyPatches,
-  filterCatalog,
+  filterCatalogGroups,
+  groupAddPayload,
   mergeProductsById,
   selectedItemIds,
   shouldLoadCatalog,
@@ -13,8 +13,26 @@ import {
   type SearchResult,
   type SessionProduct,
 } from "@/app/_components/product-picker";
+import { groupByProduct } from "@/server/product-groups";
 
 const valid = { quota: "50", minOrder: "2", flashPrice: "150000" };
+
+const searchRow = (itemId: number, o: Partial<SearchResult> = {}) => ({
+  itemId,
+  skuCode: `SKU-${itemId}`,
+  itemGroupName: `Varian ${itemId}`,
+  productName: "Kabel 2 Pin",
+  itemGroupId: 1868,
+  price: 10000,
+  minOrder: 1,
+  stock: 0, // zero stock is now legal
+  image: null,
+  ...o,
+});
+
+const kabel = groupByProduct([
+  searchRow(11), searchRow(12), searchRow(13),
+])[0]!;
 
 function rosterRow(itemId: number, overrides: Partial<SessionProduct> = {}) {
   return {
@@ -65,18 +83,78 @@ describe("canSaveRow", () => {
   });
 });
 
-describe("canAddRow", () => {
-  it("blocks a zero-stock catalog row from entering the session", () => {
-    expect(canAddRow(0)).toBe(false);
+describe("groupAddPayload", () => {
+  it("SCHEDULED posts only variants without a roster row (config preserved)", () => {
+    const payload = groupAddPayload(
+      kabel,
+      [{ itemId: 11, hidden: false }],
+      false,
+    );
+    expect(payload.map((v) => v.itemId)).toEqual([12, 13]);
   });
-
-  it("keeps unknown stock addable — null renders \"—\", not 0 (spec: unknown ≠ zero)", () => {
-    expect(canAddRow(null)).toBe(true);
+  it("live posts every variant so existing rows take the unhide path", () => {
+    const payload = groupAddPayload(
+      kabel,
+      [{ itemId: 11, hidden: true }],
+      true,
+    );
+    expect(payload.map((v) => v.itemId)).toEqual([11, 12, 13]);
   });
+  it("includes zero-stock variants", () => {
+    expect(groupAddPayload(kabel, [], false).map((v) => v.stock)).toEqual([0, 0, 0]);
+  });
+  it("SCHEDULED treats a hidden rostered row as rostered (state is about rows)", () => {
+    const payload = groupAddPayload(
+      kabel,
+      [{ itemId: 12, hidden: true }],
+      false,
+    );
+    expect(payload.map((v) => v.itemId)).toEqual([11, 13]);
+  });
+});
 
-  it("allows any positive stock through", () => {
-    expect(canAddRow(1)).toBe(true);
-    expect(canAddRow(1775)).toBe(true);
+describe("filterCatalogGroups", () => {
+  const rows = [
+    searchRow(11, { itemGroupName: "Nylon, 2 Pin Male", productName: "Kabel" }),
+    searchRow(12, { itemGroupName: "PVC, 2 Pin Female", productName: "Kabel" }),
+    searchRow(21, { itemGroupId: null, productName: "Adaptor", itemGroupName: "Adaptor 12V" }),
+  ];
+  it("matches a variant and keeps the whole group", () => {
+    const groups = filterCatalogGroups(rows, "nylon");
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.variants.map((v) => v.itemId)).toEqual([11, 12]);
+  });
+  it("matches the product name and SKU too", () => {
+    expect(filterCatalogGroups(rows, "adaptor").map((g) => g.key)).toEqual(["item:21"]);
+    expect(filterCatalogGroups(rows, "SKU-21").map((g) => g.key)).toEqual(["item:21"]);
+  });
+  it("empty query returns every group", () => {
+    expect(filterCatalogGroups(rows, "  ")).toHaveLength(2);
+  });
+  it("leaves itemId 0 fallback rows out of every group", () => {
+    const fallback = searchRow(0, {
+      itemGroupId: null,
+      productName: "",
+      itemGroupName: "",
+    });
+    expect(filterCatalogGroups([fallback, ...rows], "")).toHaveLength(2);
+  });
+  it("trims surrounding whitespace before matching", () => {
+    expect(filterCatalogGroups(rows, "  nylon  ").map((g) => g.key)).toEqual(["group:1868"]);
+  });
+  it("never matches on price or stock digits", () => {
+    expect(filterCatalogGroups(rows, "10000")).toEqual([]);
+  });
+  it("caps groups at the limit (default 100)", () => {
+    const big = Array.from({ length: 150 }, (_, i) =>
+      searchRow(i + 1, {
+        itemGroupId: i + 1,
+        itemGroupName: `Produk ${i}`,
+        productName: `Produk ${i}`,
+      }),
+    );
+    expect(filterCatalogGroups(big, "produk")).toHaveLength(100);
+    expect(filterCatalogGroups(big, "produk", 5)).toHaveLength(5);
   });
 });
 
@@ -208,6 +286,8 @@ function catalogRow(
     itemId,
     skuCode,
     itemGroupName,
+    itemGroupId: null,
+    productName: itemGroupName,
     price: 1000,
     minOrder: 1,
     stock: null,
@@ -215,12 +295,6 @@ function catalogRow(
     ...overrides,
   };
 }
-
-const CATALOG: SearchResult[] = [
-  catalogRow(1, "Kuangyu Dream - SLA", "[SLA]UA000044N"),
-  catalogRow(2, "Sepeda Listrik X1", "SKU-SPD-X1"),
-  catalogRow(3, "Helm Standar", "SKU-HELM-01"),
-];
 
 describe("shouldLoadCatalog", () => {
   const fresh = { open: true, loaded: false, inFlight: false, errored: false };
@@ -251,55 +325,6 @@ describe("shouldLoadCatalog", () => {
 
   it("retries after close+reopen: errored cleared, guard opens again", () => {
     expect(shouldLoadCatalog({ ...fresh, errored: false })).toBe(true);
-  });
-});
-
-describe("filterCatalog", () => {
-  it("matches item names case-insensitively", () => {
-    expect(filterCatalog(CATALOG, "sepeda").map((r) => r.itemId)).toEqual([2]);
-  });
-
-  it("matches SKU substrings, including bracketed codes", () => {
-    expect(filterCatalog(CATALOG, "sla").map((r) => r.itemId)).toEqual([1]);
-    expect(filterCatalog(CATALOG, "helm-01").map((r) => r.itemId)).toEqual([3]);
-  });
-
-  it("returns the whole catalog for empty or whitespace queries", () => {
-    expect(filterCatalog(CATALOG, "")).toHaveLength(3);
-    expect(filterCatalog(CATALOG, "   ")).toHaveLength(3);
-  });
-
-  it("caps results at the limit (default 100)", () => {
-    const big = Array.from({ length: 150 }, (_, i) =>
-      catalogRow(i, `Produk ${i}`, `SKU-${i}`),
-    );
-    expect(filterCatalog(big, "produk")).toHaveLength(100);
-    expect(filterCatalog(big, "produk", 5)).toHaveLength(5);
-  });
-
-  it("never matches on price or stock digits", () => {
-    expect(filterCatalog(CATALOG, "1000")).toEqual([]);
-  });
-
-  it("ignores the new v2 fields — stock numbers and image URLs never match", () => {
-    // Task 4 puts `image` on every row and makes `stock` real; matching is
-    // still name/SKU-only, so a raw ERP figure like -14 or a CDN fragment
-    // must not surface rows.
-    const withV2 = [
-      catalogRow(1, "Sepeda Listrik X1", "SKU-SPD-X1", {
-        stock: -14,
-        image: "https://cdn.jubelio.example/img/sku-spd-x1.jpg",
-      }),
-      catalogRow(2, "Helm Standar", "SKU-HELM-01", { stock: 1775 }),
-    ];
-    expect(filterCatalog(withV2, "-14")).toEqual([]);
-    expect(filterCatalog(withV2, "1775")).toEqual([]);
-    expect(filterCatalog(withV2, "jubelio.example")).toEqual([]);
-    expect(filterCatalog(withV2, "x1").map((r) => r.itemId)).toEqual([1]);
-  });
-
-  it("trims surrounding whitespace before matching", () => {
-    expect(filterCatalog(CATALOG, "  helm  ").map((r) => r.itemId)).toEqual([3]);
   });
 });
 

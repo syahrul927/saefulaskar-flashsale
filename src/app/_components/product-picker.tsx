@@ -37,7 +37,11 @@ import { StatusBadge } from "@/app/_components/status-badge";
 import { useDebouncedValue } from "@/app/_components/use-debounced-value";
 import { useSessionExpiry } from "@/app/_components/use-session-expiry";
 import { canEditProducts } from "@/server/session-products-edit";
-import { groupByProduct, type ProductGroup } from "@/server/product-groups";
+import {
+  groupAddState,
+  groupByProduct,
+  type ProductGroup,
+} from "@/server/product-groups";
 import { formatRupiah } from "@/lib/format";
 import {
   PRODUCT_TYPES,
@@ -83,6 +87,12 @@ export type SearchResult = {
   itemId: number;
   skuCode: string;
   itemGroupName: string;
+  /** Jubelio masters identity (Task 1) — `null` on legacy rows and on the
+   *  junk-variants fallback row, which need no group. */
+  itemGroupId: number | null;
+  /** Item-level product name from Jubelio masters — `""` on the fallback
+   *  row; the group header title. */
+  productName: string;
   /** Normal (catalog) price — rendered struck in the picker rows. */
   price: number;
   minOrder: number;
@@ -98,28 +108,55 @@ export type SearchResult = {
 };
 
 /**
- * Client-side catalog filter — the upstream masters endpoint rejects every
- * query param (spec probe 2026-10-26), so search matches name/SKU
- * substrings locally against the cached full catalog. Case-insensitive,
- * whitespace-trimmed; empty query returns the whole list. Results are capped
- * (`cap = 100`) because the dialog renders plain divs, not a virtualized
- * list. Exported for unit tests.
+ * Client-side catalog filter, GROUPED (Task 4) — the upstream masters endpoint
+ * rejects every query param (spec probe 2026-10-26), so search matches
+ * name/variant/SKU substrings locally against the cached full catalog.
+ * Case-insensitive, whitespace-trimmed; empty query returns every group.
+ * Fallback rows (`itemId === 0`, junk masters variants) are dropped here —
+ * the picker renders those individually and ungrouped. A group is kept whole
+ * when its product name, any variant label, or any SKU matches; a matching
+ * variant keeps its siblings. Groups are capped (`cap = 100`) because the
+ * dialog renders plain divs, not a virtualized list. Exported for unit tests.
  */
-export function filterCatalog(
+export function filterCatalogGroups(
   rows: SearchResult[],
   query: string,
   cap = 100,
-): SearchResult[] {
+): ProductGroup<SearchResult>[] {
   const q = query.trim().toLowerCase();
-  const matched =
-    q === ""
-      ? rows
-      : rows.filter(
-          (r) =>
-            r.itemGroupName.toLowerCase().includes(q) ||
-            r.skuCode.toLowerCase().includes(q),
-        );
-  return matched.slice(0, cap);
+  const groups = groupByProduct(rows.filter((r) => r.itemId !== 0));
+  if (q === "") return groups.slice(0, cap);
+  return groups
+    .filter(
+      (g) =>
+        g.productName.toLowerCase().includes(q) ||
+        g.variants.some(
+          (v) =>
+            v.itemGroupName.toLowerCase().includes(q) ||
+            v.skuCode.toLowerCase().includes(q),
+        ),
+    )
+    .slice(0, cap);
+}
+
+/**
+ * The POST payload for a group add, variant-scoped by session status (Task 4,
+ * design Ruling 1): SCHEDULED posts only variants WITHOUT a roster row — an
+ * item that already has one would hit the reset-style upsert and wipe its
+ * per-variant config, so it is left untouched. A live session posts EVERY
+ * variant: existing rows take the server's `unhide_only` path and keep their
+ * config, new ones import normally. Hidden rostered rows count as rostered in
+ * both branches (`groupAddState` decides whether a re-add is even needed).
+ * Exported for unit tests.
+ */
+export function groupAddPayload(
+  group: ProductGroup<SearchResult>,
+  rostered: readonly { itemId: number; hidden: boolean }[],
+  isLive: boolean,
+): SearchResult[] {
+  if (isLive) return group.variants;
+  const rosteredIds = new Set(rostered.map((r) => r.itemId));
+  return group.variants.filter((v) => !rosteredIds.has(v.itemId));
 }
 
 /**
@@ -289,16 +326,6 @@ function canSaveRow(drafts: {
 }
 
 /**
- * Guard for the search rows' `+ Tambah` button (Task 8): a product the ERP
- * reports as zero stock must not enter a session — it could never sell.
- * Unknown stock (`null`, rendered "—") stays addable: unknown ≠ zero, the
- * v2 map simply had no row for it.
- */
-function canAddRow(stock: number | null): boolean {
-  return stock !== 0;
-}
-
-/**
  * One roster row's unsaved edit values (the Save-bar draft model). The three
  * numeric fields stay strings so a cleared/typing cell is representable;
  * `dirtyPatches` parses them and compares against the saved row.
@@ -392,9 +419,10 @@ export function summarizeGroup(
 }
 
 /**
- * Which Jubelio item ids already sit in the roster. The picker modal keys its
- * `+ Tambah` ↔ `✓ Ditambah` toggle and its `N dipilih` counter off this set —
- * selection lives on the roster (by `itemId`), so it survives any re-query.
+ * Which Jubelio item ids already sit in the roster. The picker modal's
+ * `N varian dipilih` footer chip counts this set (the group state buttons
+ * read `groupAddState` off `products` directly) — selection lives on the
+ * roster (by `itemId`), so it survives any re-query.
  */
 function selectedItemIds(products: readonly { itemId: number }[]): Set<number> {
   return new Set(products.map((p) => p.itemId));
@@ -1211,9 +1239,19 @@ function ProductPicker({
    * as "gagal memuat", not "produk tidak ditemukan" (final review I-4).
    * Cleared by the next successful load. */
   const [loadErrored, setLoadErrored] = useState(false);
-  /** Item currently in-flight on an add/remove/hide POST-DELETE-PUT
-   * (single-flight). */
+  /** Roster row currently in-flight on a hide/show PUT (single-flight). The
+   *  picker's add/un-add no longer touches this — group ops span variants, so
+   *  they key their own `busyGroup` below (Task 4). */
   const [busyItem, setBusyItem] = useState<number | null>(null);
+  /** Product group currently in-flight on a picker add/un-add (single-flight),
+   *  keyed by `group.key` — one group POST spans every variant, so a single
+   *  itemId busy-state would be meaningless. */
+  const [busyGroup, setBusyGroup] = useState<string | null>(null);
+  /** Catalog groups the admin expanded to preview the variants (Task 4) —
+   *  starts collapsed, like the roster's group headers. */
+  const [expandedPickerGroups, setExpandedPickerGroups] = useState<Set<string>>(
+    () => new Set(),
+  );
   /** Unsaved per-row edits, keyed by itemId — the Save bar's draft model. */
   const [drafts, setDrafts] = useState<Map<number, RowDraft>>(() => new Map());
   /** Rows whose last flush failed: kept dirty with a red tint (spec R5). */
@@ -1390,29 +1428,73 @@ function ProductPicker({
   }, [pickerOpen, catalog, loadingCatalog, loadErrored, signOutOnExpiry]);
 
   const debouncedSearch = useDebouncedValue(search, 300);
+  // Grouped search results (Task 4): one row per product group. `itemId 0`
+  // fallback rows are dropped here and rendered separately, ungrouped.
   const results = useMemo(
-    () => (catalog ? filterCatalog(catalog, debouncedSearch) : []),
+    () => (catalog ? filterCatalogGroups(catalog, debouncedSearch) : []),
     [catalog, debouncedSearch],
   );
+  /** All products in the catalog (fallback rows excluded), uncapped — the
+   *  footer's `X/Y produk` denominator. */
+  const catalogProductCount = useMemo(
+    () => (catalog ? filterCatalogGroups(catalog, "", Infinity).length : 0),
+    [catalog],
+  );
+  const fallbackRows = useMemo(() => {
+    if (!catalog) return [];
+    const q = debouncedSearch.trim().toLowerCase();
+    return catalog.filter(
+      (r) =>
+        r.itemId === 0 &&
+        (q === "" ||
+          r.itemGroupName.toLowerCase().includes(q) ||
+          r.skuCode.toLowerCase().includes(q)),
+    );
+  }, [catalog, debouncedSearch]);
 
-  async function add(product: SearchResult) {
-    // While live, a rostered-but-hidden row shows `+ Tambah`; the POST then
-    // takes the unhide-only path server-side and the row comes back in
-    // `products` — same merge, different toast (nothing was "added").
-    const wasRostered = products.some((p) => p.itemId === product.itemId);
-    setBusyItem(product.itemId);
+  function togglePickerGroup(key: string, currentlyExpanded: boolean) {
+    setExpandedPickerGroups((prev) => {
+      const next = new Set(prev);
+      if (currentlyExpanded) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  /** POST body for one variant of a group add — the Jubelio group metadata
+   * rides the existing variant fields, but `itemGroupId` (null) and
+   * `productName` (empty) are omitted so legacy/junk rows never fail the
+   * route's zod contract (both optional — positive int / non-empty string,
+   * not nullable). */
+  function groupRowBody(row: SearchResult): Record<string, unknown> {
+    const body: Record<string, unknown> = {
+      itemId: row.itemId,
+      skuCode: row.skuCode,
+      itemGroupName: row.itemGroupName,
+      originalPrice: row.price,
+    };
+    if (row.itemGroupId !== null) body.itemGroupId = row.itemGroupId;
+    if (row.productName.trim() !== "") body.productName = row.productName;
+    return body;
+  }
+
+  /** Group add (Task 4): POSTs `groupAddPayload` — the SCHEDULED filter that
+   * keeps already-configured variants untouched, or the live "every variant,
+   * existing rows take the unhide-only path" list. */
+  async function addGroup(group: ProductGroup<SearchResult>) {
+    const payload = groupAddPayload(group, products, isLive);
+    if (payload.length === 0) return;
+    // Mirrors the single-row add: a live add that was really a re-show of
+    // hidden rows says so in its toast.
+    const wasRostered = payload.some((v) =>
+      products.some((p) => p.itemId === v.itemId),
+    );
+    setBusyGroup(group.key);
     try {
       const res = await fetch(`/api/sessions/${sessionId}/products`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify([
-          {
-            itemId: product.itemId,
-            skuCode: product.skuCode,
-            itemGroupName: product.itemGroupName,
-            originalPrice: product.price,
-          },
-        ]),
+        body: JSON.stringify(payload.map(groupRowBody)),
       });
       const data = (await res.json().catch(() => null)) as {
         ok?: boolean;
@@ -1429,9 +1511,9 @@ function ProductPicker({
         return;
       }
       // Import guard (Task 5): rows the v2 lookup could not number are
-      // skipped server-side and never persisted — name the count, and leave
-      // them addable (they stay out of `products`, so the roster and the
-      // `✓ Ditambah` toggle don't move for them).
+      // skipped server-side and never persisted — name the count and leave
+      // them addable (they stay out of `products`, so the group shows
+      // `Tambah sisanya`).
       if (data.skipped?.length) {
         toast.error(
           `${data.skipped.length} produk dilewati — stok belum bisa dicek di ERP, coba lagi.`,
@@ -1440,40 +1522,37 @@ function ProductPicker({
       const added = data.products ?? [];
       if (added.length > 0) {
         // POST answers with raw drizzle rows (no v2 join) — pass the picked
-        // catalog row so the merged roster row shows the same thumbnail and
-        // stock the admin just saw in the search list, not a letter tile +
-        // "—" until the next reload.
-        setProducts((prev) => mergeProductsById(prev, added, [product]));
+        // catalog rows so merged roster rows show the same thumbnails/stocks
+        // the admin just saw in the search list, not letter tiles + "—" until
+        // the next reload.
+        setProducts((prev) => mergeProductsById(prev, added, payload));
         // An unhide never touches config, so a draft that merely repeats the
         // saved values is no longer a pending change — retire it.
         dropRedundantDrafts(added);
         toast.success(
-          wasRostered && isLive ? "Produk ditampilkan." : "Produk ditambahkan.",
+          wasRostered && isLive
+            ? "Produk ditampilkan."
+            : "Produk ditambahkan.",
         );
       }
     } catch {
       toast.error("Terjadi kesalahan, coba lagi.");
     } finally {
-      setBusyItem(null);
+      setBusyGroup(null);
     }
   }
 
-  /** The picker's `✓ Ditambah` side of the toggle: reuses the roster DELETE
-   * (SCHEDULED only — the DELETE 409s once the session is live). */
-  async function unadd(product: SearchResult) {
-    setBusyItem(product.itemId);
+  /** The SCHEDULED `✓ Ditambah` side of the picker toggle: un-adds every
+   * variant of the group through the roster DELETE (which 409s once the
+   * session is live — live never deletes; hiding is the roster eye's job and
+   * the button is disabled there). */
+  async function unaddGroup(group: ProductGroup<SearchResult>) {
+    setBusyGroup(group.key);
     try {
-      await remove(product.itemId);
+      await Promise.all(group.variants.map((v) => remove(v.itemId)));
     } finally {
-      setBusyItem(null);
+      setBusyGroup(null);
     }
-  }
-
-  /** Live sessions have no un-add: `✓ Ditambah` on a visible roster row
-   * hides it (same instant PUT the roster's eye button uses). */
-  function hideRostered(row: SearchResult) {
-    const product = products.find((p) => p.itemId === row.itemId);
-    if (product) void toggleHidden(product);
   }
 
   /**
@@ -1704,14 +1783,6 @@ function ProductPicker({
                   className="dark:bg-input/30 h-9 bg-neutral-50 pl-8 font-mono text-xs"
                 />
               </div>
-              <span className="shrink-0 font-mono text-xs whitespace-nowrap text-neutral-500 dark:text-neutral-400">
-                {loadErrored && catalog === null
-                  ? "—"
-                  : catalog
-                    ? `${results.length}/${catalog.length}`
-                    : "…"}{" "}
-                SKU
-              </span>
             </div>
 
             <div className="dark:bg-input/20 min-h-0 flex-1 space-y-2 overflow-y-auto bg-neutral-50/50 p-3 sm:p-4">
@@ -1735,25 +1806,150 @@ function ProductPicker({
               {!loadingCatalog &&
                 !loadErrored &&
                 search.trim() !== "" &&
-                results.length === 0 && (
+                results.length === 0 &&
+                fallbackRows.length === 0 && (
                   <p className="py-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
                     Produk tidak ditemukan. Coba kata kunci lain.
                   </p>
                 )}
 
               {!loadingCatalog &&
-                results.map((r) => {
-                  const label = r.itemGroupName || r.skuCode;
-                  const isAdded = selected.has(r.itemId);
-                  // Task 8: the zero-stock guard bites the ADD side only — a
-                  // rostered row (✓ Ditambah) must stay hide/remove-able.
-                  // In live sessions a hidden roster row shows `+ Tambah`
-                  // (re-add = unhide), so it is guarded too: it re-enters
-                  // the sale.
-                  const stockBlocked = !isAdded && canAddRow(r.stock) === false;
+                results.map((group) => {
+                  // A group always holds ≥ 1 variant (groupByProduct only
+                  // groups seen rows) — the first variant is safe to trust.
+                  const first = group.variants[0]!;
+                  const label = first.itemGroupName || first.skuCode;
+                  const state = groupAddState(
+                    group.variants,
+                    products,
+                    isLive,
+                  );
+                  const isDone = state === "done";
+                  const hasBusy = busyGroup !== null;
+                  const expanded = expandedPickerGroups.has(group.key);
                   return (
                     <div
-                      key={r.itemId}
+                      key={group.key}
+                      className="dark:border-border dark:bg-card rounded-xl border border-neutral-200 bg-white transition hover:border-neutral-300"
+                    >
+                      <div className="flex items-center justify-between gap-2 p-2.5 sm:gap-3 sm:p-3">
+                        <div className="flex min-w-0 items-center gap-1 sm:gap-2">
+                          <button
+                            type="button"
+                            aria-expanded={expanded}
+                            aria-label={
+                              expanded
+                                ? `Sembunyikan varian ${group.productName}`
+                                : `Tampilkan varian ${group.productName}`
+                            }
+                            onClick={() =>
+                              togglePickerGroup(group.key, expanded)
+                            }
+                            className="shrink-0 text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-100"
+                          >
+                            <CaretDown
+                              weight="bold"
+                              className={cn(
+                                "block size-4 transition-transform",
+                                !expanded && "-rotate-90",
+                              )}
+                            />
+                          </button>
+                          <SearchThumb image={first.image} label={label} />
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-bold text-neutral-950 dark:text-neutral-50">
+                              {group.productName}
+                            </div>
+                            <div className="mt-0.5 font-mono text-[10px] text-neutral-500 dark:text-neutral-400">
+                              {group.variants.length} varian
+                            </div>
+                          </div>
+                        </div>
+                        {/* Zero stock is addable (Task 4): the old guard is
+                            gone, so a `+ Tambah` row may still import a
+                            numbered zero-stock variant as sold out. */}
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          aria-pressed={isDone}
+                          aria-label={
+                            isDone
+                              ? isLive
+                                ? `${group.productName} sudah lengkap di roster`
+                                : `Hapus semua varian ${group.productName} dari roster`
+                              : state === "partial"
+                                ? `Tambah varian ${group.productName} yang belum ada`
+                                : `Tambah ${group.productName} ke roster`
+                          }
+                          isLoading={busyGroup === group.key}
+                          disabled={hasBusy || (isDone && isLive)}
+                          onClick={() => {
+                            if (isDone) {
+                              // SCHEDULED un-adds via DELETE; live never
+                              // deletes — hiding is the roster eye's job.
+                              if (!isLive) void unaddGroup(group);
+                            } else {
+                              void addGroup(group);
+                            }
+                          }}
+                          className={cn(
+                            "shrink-0 rounded-lg font-bold",
+                            isDone
+                              ? "border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+                              : "border-border bg-secondary text-secondary-foreground border hover:bg-neutral-200 dark:hover:bg-neutral-700",
+                          )}
+                        >
+                          {isDone
+                            ? "✓ Ditambah"
+                            : state === "partial"
+                              ? "Tambah sisanya"
+                              : "+ Tambah"}
+                        </Button>
+                      </div>
+
+                      {expanded && (
+                        <div className="dark:border-border border-t border-neutral-100">
+                          {group.variants.map((v) => (
+                            <div
+                              key={v.itemId}
+                              className="flex items-center justify-between gap-2 border-b border-neutral-50 py-2 pr-3 pl-9 last:border-b-0 sm:pr-4 sm:pl-11"
+                            >
+                              <div className="min-w-0 truncate text-xs font-medium text-neutral-800 dark:text-neutral-200">
+                                {v.itemGroupName || v.skuCode}
+                              </div>
+                              <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 font-mono text-[10px] text-neutral-500 sm:gap-2 dark:text-neutral-400">
+                                <StatusBadge tone="neutral">
+                                  {v.skuCode || "—"}
+                                </StatusBadge>
+                                <span className="text-neutral-400 line-through dark:text-neutral-500">
+                                  {formatRupiah(v.price)}
+                                </span>
+                                <span
+                                  className={cn(
+                                    "font-mono tabular-nums",
+                                    v.stock === 0 &&
+                                      "font-bold text-red-600 dark:text-red-400",
+                                  )}
+                                >
+                                  Stok {v.stock ?? "—"}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+              {/* Fallback rows (`itemId 0`) — junk/absent masters variants: no
+                  group, rendered individually, ungroupable and un-addable. */}
+              {!loadingCatalog &&
+                fallbackRows.map((r, index) => {
+                  const label = r.itemGroupName || r.skuCode || `Item #${r.itemId}`;
+                  return (
+                    <div
+                      key={`fallback-${index}`}
                       className="dark:border-border dark:bg-card flex items-center justify-between gap-2 rounded-xl border border-neutral-200 bg-white p-2.5 transition hover:border-neutral-300 sm:gap-3 sm:p-3"
                     >
                       <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
@@ -1769,8 +1965,6 @@ function ProductPicker({
                             <span className="text-neutral-400 line-through dark:text-neutral-500">
                               {formatRupiah(r.price)}
                             </span>
-                            {/* Zero stock turns the cell red so the
-                                disabled `+ Tambah` reads as caused (Task 8). */}
                             <span
                               className={cn(
                                 "font-mono tabular-nums",
@@ -1786,44 +1980,30 @@ function ProductPicker({
                       <Button
                         size="xs"
                         variant="ghost"
-                        aria-pressed={isAdded}
-                        aria-label={
-                          isAdded
-                            ? isLive
-                              ? `Sembunyikan ${label} dari toko`
-                              : `Hapus ${label} dari roster`
-                            : `Tambah ${label} ke roster`
-                        }
-                        isLoading={busyItem === r.itemId}
-                        disabled={stockBlocked || busyItem !== null}
-                        title={stockBlocked ? "Stok 0" : undefined}
-                        onClick={() =>
-                          isAdded
-                            ? isLive
-                              ? hideRostered(r)
-                              : unadd(r)
-                            : add(r)
-                        }
-                        className={cn(
-                          "shrink-0 rounded-lg font-bold",
-                          isAdded
-                            ? "border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
-                            : "border-border bg-secondary text-secondary-foreground border hover:bg-neutral-200 dark:hover:bg-neutral-700",
-                        )}
+                        disabled
+                        aria-label={`Data varian tidak tersedia untuk ${label}`}
+                        className="shrink-0 rounded-lg font-bold border border-border bg-secondary text-secondary-foreground"
                       >
-                        {isAdded ? "✓ Ditambah" : "+ Tambah"}
+                        + Tambah
                       </Button>
                     </div>
                   );
                 })}
             </div>
 
-            <div className="dark:border-border dark:bg-input/30 flex items-center justify-between gap-3 border-t border-neutral-200 bg-neutral-50 p-3 sm:p-4">
-              <span className="font-mono text-xs text-neutral-500 dark:text-neutral-400">
-                <b className="text-neutral-950 dark:text-neutral-50">
-                  {selected.size} dipilih
-                </b>
-              </span>
+            <div className="dark:border-border dark:bg-input/30 flex flex-wrap items-center justify-between gap-3 border-t border-neutral-200 bg-neutral-50 p-3 sm:p-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono text-xs text-neutral-500 dark:text-neutral-400">
+                  {loadErrored && catalog === null
+                    ? "—"
+                    : catalog === null
+                      ? "… produk"
+                      : `${results.length}/${catalogProductCount} produk`}
+                </span>
+                <span className="dark:border-emerald-900 dark:bg-emerald-950/40 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                  {selected.size} varian dipilih
+                </span>
+              </div>
               <DialogClose render={<Button variant="ink" />}>
                 Selesai Konfigurasi
               </DialogClose>
@@ -2063,7 +2243,6 @@ function ProductPicker({
 // itemId-keyed selection/merge helpers (pure, no React).
 export {
   ProductPicker,
-  canAddRow,
   canSaveRow,
   categoryText,
   selectedItemIds,
