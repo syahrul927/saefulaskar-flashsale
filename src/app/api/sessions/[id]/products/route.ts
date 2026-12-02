@@ -2,7 +2,11 @@ import { and, eq, inArray } from "drizzle-orm";
 
 import { getSession } from "@/server/better-auth/server";
 import { db } from "@/server/db";
-import { flashSessions, sessionProducts } from "@/server/db/schema";
+import {
+  flashSessions,
+  sessionProducts,
+  type ProductType,
+} from "@/server/db/schema";
 import { getStockMap, type StockMap } from "@/server/jubelio-catalog";
 import { resolveImportRow } from "@/server/jubelio-import";
 import { canEditProducts, reAddDecision } from "@/server/session-products-edit";
@@ -24,6 +28,10 @@ const ProductInput = z.object({
   skuCode: z.string().min(1).optional(),
   itemGroupName: z.string().min(1).optional(),
   originalPrice: z.number().int().nonnegative(),
+  // Jubelio master identity the picker carries when the item belongs to a
+  // variant group; omitted (not `null`) for unrelated items and re-adds.
+  itemGroupId: z.number().int().positive().optional(),
+  productName: z.string().min(1).optional(),
 });
 
 /**
@@ -188,14 +196,16 @@ export async function POST(
   // can actually import. An ENDED session never reaches this line: the
   // `canEditProducts` guard above rejects it first (`reAddDecision` has no
   // ENDED branch by design).
-  const unhideItemIds: number[] = [];
+  const unhideItems: z.infer<typeof ProductInput>[] = [];
   const importItems: z.infer<typeof ProductInput>[] = [];
   for (const input of items) {
     if (
       reAddDecision(session.status, existingByItem.get(input.itemId)) ===
       "unhide_only"
     ) {
-      unhideItemIds.push(input.itemId);
+      // The whole input rides along: the unhide update propagates the picker's
+      // group metadata per item, so it needs the item's fields, not just its id.
+      unhideItems.push(input);
     } else {
       importItems.push(input);
     }
@@ -242,68 +252,161 @@ export async function POST(
 
   let created;
   try {
+    const importedRows = pending
+      .filter((row) => row !== null)
+      .map(({ input, resolved }) => ({ input, resolved }));
+
+    // Task 5 — derive each group's type from its stored members plus the rows
+    // this batch actually imports (skipped excluded). The read is narrow
+    // ({itemId, itemGroupId}) and only runs when the batch carries group ids;
+    // legacy batches keep the single-read shape.
+    const importedItems = importedRows.map(({ input }) => input);
+    const groupIds = Array.from(
+      new Set(
+        importedItems
+          .map((input) => input.itemGroupId)
+          .filter((groupId): groupId is number => groupId != null),
+      ),
+    );
+    const groupMemberIds = new Map<number, Set<number>>();
+    if (groupIds.length > 0) {
+      const groupRows = await db
+        .select({
+          itemId: sessionProducts.itemId,
+          itemGroupId: sessionProducts.itemGroupId,
+        })
+        .from(sessionProducts)
+        .where(
+          and(
+            eq(sessionProducts.sessionId, id),
+            inArray(sessionProducts.itemGroupId, groupIds),
+          ),
+        );
+      for (const row of groupRows) {
+        if (row.itemGroupId == null) continue;
+        const members =
+          groupMemberIds.get(row.itemGroupId) ?? new Set<number>();
+        members.add(row.itemId);
+        groupMemberIds.set(row.itemGroupId, members);
+      }
+      for (const input of importedItems) {
+        if (input.itemGroupId == null) continue;
+        const members =
+          groupMemberIds.get(input.itemGroupId) ?? new Set<number>();
+        members.add(input.itemId);
+        groupMemberIds.set(input.itemGroupId, members);
+      }
+    }
+    // Distinct stored + batch variants > 1 → the group is `variable`; a single
+    // member (or no group at all) stays `single`.
+    const groupTypeFor = (input: z.infer<typeof ProductInput>): ProductType =>
+      input.itemGroupId != null &&
+      (groupMemberIds.get(input.itemGroupId)?.size ?? 0) > 1
+        ? "variable"
+        : "single";
+
     const imported = await Promise.all(
-      pending
-        .filter((row) => row !== null)
-        .map(({ input, resolved }) =>
-          db
-            .insert(sessionProducts)
-            .values({
-              sessionId: id,
-              itemId: input.itemId,
+      importedRows.map(({ input, resolved }) =>
+        db
+          .insert(sessionProducts)
+          .values({
+            sessionId: id,
+            itemId: input.itemId,
+            skuCode: input.skuCode ?? "",
+            itemGroupName: input.itemGroupName ?? "",
+            itemGroupId: input.itemGroupId ?? null,
+            productName: input.productName ?? input.itemGroupName ?? "",
+            originalPrice: input.originalPrice,
+            sessionQuota: resolved.sessionQuota,
+            jubelioStock: resolved.jubelioStock,
+            imageUrl: resolved.imageUrl,
+            flashPrice: input.originalPrice,
+            minOrder: 1,
+            claimed: 0,
+            category: "",
+            type: groupTypeFor(input),
+          })
+          .onConflictDoUpdate({
+            target: [sessionProducts.sessionId, sessionProducts.itemId],
+            set: {
               skuCode: input.skuCode ?? "",
               itemGroupName: input.itemGroupName ?? "",
+              itemGroupId: input.itemGroupId ?? null,
+              productName: input.productName ?? input.itemGroupName ?? "",
               originalPrice: input.originalPrice,
               sessionQuota: resolved.sessionQuota,
               jubelioStock: resolved.jubelioStock,
               imageUrl: resolved.imageUrl,
               flashPrice: input.originalPrice,
               minOrder: 1,
-              claimed: 0,
               category: "",
-            })
-            .onConflictDoUpdate({
-              target: [sessionProducts.sessionId, sessionProducts.itemId],
-              set: {
-                skuCode: input.skuCode ?? "",
-                itemGroupName: input.itemGroupName ?? "",
-                originalPrice: input.originalPrice,
-                sessionQuota: resolved.sessionQuota,
-                jubelioStock: resolved.jubelioStock,
-                imageUrl: resolved.imageUrl,
-                flashPrice: input.originalPrice,
-                minOrder: 1,
-                category: "",
-                // Deliberately NOT `hidden`: Ruling 1 pins SCHEDULED to today's
-                // reset (price/minOrder/category/quota only). This IS reachable
-                // — PUT accepts `hidden` while SCHEDULED, so re-adding that row
-                // upserts it back still-hidden — and that is the spec's chosen
-                // semantics, not a gap: Task 7's picker will not offer hide for
-                // SCHEDULED rows (visibility stays PUT's field either way,
-                // never something the reset writes here).
-              },
-            })
-            .returning(),
-        ),
+              // Deliberately NOT `hidden` nor `type`: Ruling 1 pins SCHEDULED
+              // to today's reset (price/minOrder/category/quota only), and an
+              // upsert must never downgrade an existing row below "variable" —
+              // the upgrade pass below owns type growth.
+            },
+          })
+          .returning(),
+      ),
     ).then((results) => results.flat());
 
-    // `"unhide_only"` rows (design Ruling 1): one batched flag write and
-    // nothing else — the live session's config stays exactly as the admin set
-    // it. `.returning()` gives back the full rows, so these look identical to
+    // Task 5 — a group that now holds more than one item_id is `variable`:
+    // upgrade the still-`single` members (this batch's rows were already typed
+    // by `groupTypeFor`, so this reaches the stored siblings). The
+    // `type = "single"` guard keeps explicit `variable` rows and `bundle` rows
+    // untouched.
+    const variableGroupIds = Array.from(groupMemberIds.entries())
+      .filter(([, members]) => members.size > 1)
+      .map(([groupId]) => groupId);
+    await Promise.all(
+      variableGroupIds.map((groupId) =>
+        db
+          .update(sessionProducts)
+          .set({ type: "variable" })
+          .where(
+            and(
+              eq(sessionProducts.sessionId, id),
+              eq(sessionProducts.itemGroupId, groupId),
+              eq(sessionProducts.type, "single"),
+            ),
+          )
+          .returning(),
+      ),
+    );
+
+    // `"unhide_only"` rows (design Ruling 1): one flag write per re-added item
+    // — plus the group metadata the picker carried, so a live re-add can attach
+    // the group it set up this batch, and nothing else (the live session's
+    // price/minOrder/category/quota stay exactly as the admin set them).
+    // `.returning()` gives back the full rows, so these look identical to
     // imported rows in the response, and they are reported in `products`, NOT
     // in `skipped` (nothing blocked them; the ERP was simply not needed).
     const unhidden =
-      unhideItemIds.length > 0
-        ? await db
-            .update(sessionProducts)
-            .set({ hidden: false })
-            .where(
-              and(
-                eq(sessionProducts.sessionId, id),
-                inArray(sessionProducts.itemId, unhideItemIds),
+      unhideItems.length > 0
+        ? (
+            await Promise.all(
+              unhideItems.map((input) =>
+                db
+                  .update(sessionProducts)
+                  .set({
+                    hidden: false,
+                    ...(input.itemGroupId != null
+                      ? { itemGroupId: input.itemGroupId }
+                      : {}),
+                    ...(input.productName
+                      ? { productName: input.productName }
+                      : {}),
+                  })
+                  .where(
+                    and(
+                      eq(sessionProducts.sessionId, id),
+                      eq(sessionProducts.itemId, input.itemId),
+                    ),
+                  )
+                  .returning(),
               ),
             )
-            .returning()
+          ).flat()
         : [];
 
     created = [...imported, ...unhidden];

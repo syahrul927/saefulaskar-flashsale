@@ -28,6 +28,12 @@ const state = vi.hoisted(() => ({
   // list GET's row select gets WHOLE rows (`hidden` included), so the fixtures
   // are shaped per-test, not per-column-list.
   existingRows: [] as Record<string, unknown>[],
+  // Task 5: the group type derivation runs a SECOND `sessionProducts` select
+  // ({ itemId, itemGroupId }) when the batch carries group ids; the counter
+  // below decides which fixture a select hands back — the first call returns
+  // `existingRows` (the re-add read), every later one `groupRows`.
+  groupRows: [] as Record<string, unknown>[],
+  sessionProductSelects: 0,
   inserted: [] as Record<string, unknown>[],
   // The `"unhide_only"` branch (Task 4) writes through `db.update`, so the
   // builder mock records those patches the same way it records inserts.
@@ -44,14 +50,21 @@ vi.mock("@/server/db", async () => {
     db: {
       select: () => ({
         from: (table: unknown) => ({
-          where: () =>
-            Promise.resolve(
-              table === flashSessions
-                ? state.sessionRows
-                : table === sessionProducts
-                  ? state.existingRows
-                  : [],
-            ),
+          where: () => {
+            if (table !== sessionProducts) {
+              return Promise.resolve(
+                table === flashSessions ? state.sessionRows : [],
+              );
+            }
+            // First `sessionProducts` select = the re-add read (`existingRows`);
+            // the group type derivation (Task 5) is the second (`groupRows`).
+            // The list GET only ever makes the first.
+            const nth = state.sessionProductSelects;
+            state.sessionProductSelects += 1;
+            return Promise.resolve(
+              nth === 0 ? state.existingRows : state.groupRows,
+            );
+          },
         }),
       }),
       insert: (table: unknown) => ({
@@ -174,17 +187,23 @@ function postRequest(items: unknown[]) {
   });
 }
 
-const item = (itemId: number) => ({
+const item = (
+  itemId: number,
+  overrides: Record<string, unknown> = {},
+) => ({
   itemId,
   skuCode: `SKU-${itemId}`,
   itemGroupName: `Group ${itemId}`,
   originalPrice: 100000,
+  ...overrides,
 });
 
 describe("POST /api/sessions/[id]/products", () => {
   beforeEach(() => {
     state.sessionRows = [{ id: "s-1", status: "SCHEDULED" }];
     state.existingRows = [];
+    state.groupRows = [];
+    state.sessionProductSelects = 0;
     state.inserted = [];
     state.updated = [];
     state.echoSeq = 0;
@@ -423,6 +442,127 @@ describe("POST /api/sessions/[id]/products", () => {
       expect(state.updated).toEqual([{ hidden: false }]);
     });
   });
+
+  // Task 5 — group metadata rides the picker's optional `itemGroupId` /
+  // `productName` fields onto every insert/upsert row, and the group's `type`
+  // derives from how many distinct `item_id`s it holds (stored + this batch).
+  describe("variant group metadata (Task 5)", () => {
+    it("persists itemGroupId and productName on insert", async () => {
+      vi.mocked(getStockMap).mockResolvedValue(
+        new Map([[11, { available: 5, image: null }]]),
+      );
+      await POST(
+        postRequest([item(11, { itemGroupId: 1868, productName: "Kabel 2 Pin" })]),
+        params,
+      );
+      expect(state.inserted[0]).toMatchObject({
+        itemGroupId: 1868,
+        productName: "Kabel 2 Pin",
+      });
+    });
+
+    it("types a multi-variant group variable, including stored siblings", async () => {
+      state.groupRows = [{ itemId: 10, itemGroupId: 1868 }];
+      vi.mocked(getStockMap).mockResolvedValue(
+        new Map([[11, { available: 5, image: null }]]),
+      );
+      await POST(
+        postRequest([item(11, { itemGroupId: 1868, productName: "Kabel" })]),
+        params,
+      );
+      expect(state.inserted[0]).toMatchObject({ type: "variable" });
+      // The upgrade pass flips the stored sibling row (type currently `single`)
+      // to `variable`; the batched write is one patch per group.
+      expect(state.updated).toContainEqual({ type: "variable" });
+    });
+
+    it("keeps a single-variant group single", async () => {
+      vi.mocked(getStockMap).mockResolvedValue(
+        new Map([[21, { available: 5, image: null }]]),
+      );
+      await POST(
+        postRequest([item(21, { itemGroupId: 2000, productName: "Adaptor" })]),
+        params,
+      );
+      expect(state.inserted[0]).toMatchObject({ type: "single" });
+    });
+
+    it("stores null group metadata for a legacy item without it", async () => {
+      vi.mocked(getStockMap).mockResolvedValue(
+        new Map([[31, { available: 5, image: null }]]),
+      );
+      await POST(postRequest([item(31)]), params);
+      expect(state.inserted[0]).toMatchObject({
+        itemGroupId: null,
+        productName: "Group 31",
+        type: "single",
+      });
+    });
+
+    it("live re-add unhides and fills group metadata without touching config", async () => {
+      // `unhide_only` only exists for ACTIVE/PAUSED (design Ruling 1), so this
+      // live re-add runs against an ACTIVE session (`live-session`).
+      state.sessionRows = [{ id: "live-session", status: "ACTIVE" }];
+      state.existingRows = [
+        {
+          itemId: 11,
+          hidden: true,
+          sessionQuota: 5,
+          flashPrice: 1000,
+          minOrder: 2,
+          category: "kabel",
+        },
+      ];
+      vi.mocked(getStockMap).mockResolvedValue(
+        new Map([[11, { available: 5, image: null }]]),
+      );
+      await POST(
+        postRequest([item(11, { itemGroupId: 1868, productName: "Kabel" })]),
+        { params: Promise.resolve({ id: "live-session" }) },
+      );
+      expect(state.updated).toContainEqual({
+        hidden: false,
+        itemGroupId: 1868,
+        productName: "Kabel",
+      });
+      // The unhide write is hidden-flag + group metadata ONLY — the running
+      // sale's quota/price/minOrder/category stay untouched.
+      expect(state.updated).not.toContainEqual(
+        // Any field at all — not just `hidden`/metadata — means config leaked.
+        // Cast keeps `anything()`'s `any` out of the object literal type, which
+        // is exactly what `no-unsafe-assignment` wants to catch here.
+        expect.objectContaining({ sessionQuota: expect.anything() as number }),
+      );
+    });
+
+    it("imports a zero-stock numbered variant with quota 0", async () => {
+      vi.mocked(getStockMap).mockResolvedValue(
+        new Map([[41, { available: 0, image: null }]]),
+      );
+      const res = await POST(
+        postRequest([item(41, { itemGroupId: 3000, productName: "Habis" })]),
+        params,
+      );
+      expect(res.status).toBe(201);
+      expect(state.inserted[0]).toMatchObject({
+        sessionQuota: 0,
+        jubelioStock: 0,
+      });
+    });
+
+    it("imports a zero-stock single SKU with quota 0", async () => {
+      vi.mocked(getStockMap).mockResolvedValue(
+        new Map([[42, { available: 0, image: null }]]),
+      );
+      const res = await POST(postRequest([item(42)]), params);
+      expect(res.status).toBe(201);
+      expect(state.inserted[0]).toMatchObject({
+        sessionQuota: 0,
+        jubelioStock: 0,
+        type: "single",
+      });
+    });
+  });
 });
 
 // Task 4 Step 4 (review Minor-3): the list GET is the payload Task 7's roster
@@ -452,6 +592,8 @@ describe("GET /api/sessions/[id]/products", () => {
   beforeEach(() => {
     state.sessionRows = [{ id: "s-1", status: "ACTIVE" }];
     state.existingRows = [rosterRow(1, false), rosterRow(2, true)];
+    state.groupRows = [];
+    state.sessionProductSelects = 0;
     state.inserted = [];
     state.updated = [];
     state.echoSeq = 0;
