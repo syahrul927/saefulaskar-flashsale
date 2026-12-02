@@ -39,6 +39,8 @@ export function rosterProducts(
       itemId: row.itemId,
       skuCode: row.skuCode,
       itemGroupName: row.itemGroupName,
+      itemGroupId: row.itemGroupId,
+      productName: row.productName,
       originalPrice: row.originalPrice,
       sessionQuota: row.sessionQuota,
       claimed: row.claimed,

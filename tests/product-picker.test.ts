@@ -9,6 +9,7 @@ import {
   mergeProductsById,
   selectedItemIds,
   shouldLoadCatalog,
+  summarizeGroup,
   type SearchResult,
   type SessionProduct,
 } from "@/app/_components/product-picker";
@@ -21,6 +22,8 @@ function rosterRow(itemId: number, overrides: Partial<SessionProduct> = {}) {
     itemId,
     skuCode: `SKU-${itemId}`,
     itemGroupName: `Produk ${itemId}`,
+    itemGroupId: null,
+    productName: `Produk ${itemId}`,
     originalPrice: 100000,
     sessionQuota: 50,
     claimed: 0,
@@ -364,5 +367,26 @@ describe("dirtyPatches", () => {
       ]),
     );
     expect(patches).toEqual([{ itemId: 2, patch: { sessionQuota: 999 } }]);
+  });
+});
+
+describe("summarizeGroup", () => {
+  it("counts all variants, visible variants and total quota", () => {
+    expect(
+      summarizeGroup([
+        rosterRow(1, { sessionQuota: 20 }),
+        rosterRow(2, { sessionQuota: 15 }),
+        rosterRow(3, { sessionQuota: 10, hidden: true }),
+      ]),
+    ).toEqual({ variantCount: 3, visibleCount: 2, totalQuota: 45 });
+  });
+
+  it("counts an all-hidden group as zero visible, not zero variants", () => {
+    expect(
+      summarizeGroup([
+        rosterRow(1, { hidden: true, sessionQuota: 40 }),
+        rosterRow(2, { hidden: true, sessionQuota: 60 }),
+      ]),
+    ).toEqual({ variantCount: 2, visibleCount: 0, totalQuota: 100 });
   });
 });

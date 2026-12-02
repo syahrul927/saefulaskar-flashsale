@@ -1,14 +1,14 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  CaretDown,
   EyeIcon,
   EyeSlashIcon,
   FloppyDiskIcon,
   MagnifyingGlassIcon,
   PackageIcon,
-  TrashIcon,
 } from "@phosphor-icons/react";
 import { cn } from "cn";
 import { toast } from "sonner";
@@ -37,6 +37,7 @@ import { StatusBadge } from "@/app/_components/status-badge";
 import { useDebouncedValue } from "@/app/_components/use-debounced-value";
 import { useSessionExpiry } from "@/app/_components/use-session-expiry";
 import { canEditProducts } from "@/server/session-products-edit";
+import { groupByProduct, type ProductGroup } from "@/server/product-groups";
 import { formatRupiah } from "@/lib/format";
 import {
   PRODUCT_TYPES,
@@ -49,6 +50,11 @@ export type SessionProduct = {
   itemId: number;
   skuCode: string | null;
   itemGroupName: string | null;
+  /** Jubelio masters identity (Task 1/3) — `null` on legacy rows, which stay
+   *  their own single-variant group. */
+  itemGroupId: number | null;
+  /** Item-level product name from Jubelio masters — the group header title. */
+  productName: string | null;
   originalPrice: number;
   sessionQuota: number;
   claimed: number;
@@ -368,6 +374,24 @@ export function dirtyPatches(
 }
 
 /**
+ * Variant summary for a product-group header (Task 3): total variants, how
+ * many are visible (not hidden), and the sum of their quotas. Hidden rows stay
+ * on the roster but leave the storefront, so they count as variants, not
+ * visible. Exported for unit tests.
+ */
+export function summarizeGroup(
+  products: readonly SessionProduct[],
+): { variantCount: number; visibleCount: number; totalQuota: number } {
+  let visibleCount = 0;
+  let totalQuota = 0;
+  for (const p of products) {
+    if (!p.hidden) visibleCount += 1;
+    totalQuota += p.sessionQuota;
+  }
+  return { variantCount: products.length, visibleCount, totalQuota };
+}
+
+/**
  * Which Jubelio item ids already sit in the roster. The picker modal keys its
  * `+ Tambah` ↔ `✓ Ditambah` toggle and its `N dipilih` counter off this set —
  * selection lives on the roster (by `itemId`), so it survives any re-query.
@@ -415,38 +439,24 @@ function mergeProductsById(
  * Per-row edit plumbing, shared by the desktop table row and the mobile card
  * (Review Focus 4: `canEdit === false` renders no controls at all). Task 7
  * moved draft ownership up to `ProductPicker` — the row reports every edit
- * through `onDraftChange` and the roster's single Save bar flushes them;
- * this hook keeps only the remove action's own loading state.
+ * through `onDraftChange` and the roster's single Save bar flushes them; `busy`
+ * marks another request touching this row (hide in flight / batch save). The
+ * SCHEDULED trash button is gone (Task 3) — removal lives in the picker modal.
  */
 function useRowEdit({
   product,
-  canEdit,
   draft,
   onDraftChange,
-  onRemove,
   busy,
 }: {
   product: SessionProduct;
-  canEdit: boolean;
   draft: RowDraft;
   onDraftChange: (itemId: number, next: RowDraft) => void;
-  onRemove: (itemId: number) => Promise<void>;
   /** Another request touches this row (hide in flight / batch save). */
   busy: boolean;
 }) {
-  const [removing, setRemoving] = useState(false);
-
   function setDraft(patch: Partial<RowDraft>) {
     onDraftChange(product.itemId, { ...draft, ...patch });
-  }
-
-  async function handleRemove() {
-    setRemoving(true);
-    try {
-      await onRemove(product.itemId);
-    } finally {
-      setRemoving(false);
-    }
   }
 
   return {
@@ -460,10 +470,7 @@ function useRowEdit({
     setCategory: (value: string) => setDraft({ category: value }),
     type: draft.type,
     setType: (value: ProductType) => setDraft({ type: value }),
-    removing,
     busy,
-    canRemove: canEdit && !removing && !busy,
-    handleRemove,
   };
 }
 
@@ -549,7 +556,7 @@ function TypeSelect({
   return (
     <Select
       value={row.type}
-      onValueChange={(v) => row.setType(v as ProductType)}
+      onValueChange={(v) => row.setType(v!)}
       disabled={row.busy}
     >
       <SelectTrigger
@@ -576,7 +583,6 @@ type RosterRowProps = {
   options: string[];
   draft: RowDraft;
   onDraftChange: (itemId: number, next: RowDraft) => void;
-  onRemove: (itemId: number) => Promise<void>;
   onToggleHidden: (product: SessionProduct) => void;
   /** Another request touches this row (hide in flight / batch saving). */
   busy: boolean;
@@ -585,10 +591,9 @@ type RosterRowProps = {
   /** Row has unsaved edits (neutral) or failed the last flush (red). */
   dirty: boolean;
   failed: boolean;
-  /** Hide/show only makes sense while the session is live (ACTIVE/PAUSED). */
-  showHideToggle: boolean;
-  /** Hard-delete (trash) stays SCHEDULED-only — the API 409s after launch. */
-  isScheduled: boolean;
+  /** Multi-variant child row: category/type live in the group header, not
+   *  here (Task 3). */
+  multiVariant: boolean;
 };
 
 /** Desktop inline-edit roster row (design.html:284-345). */
@@ -598,21 +603,17 @@ function RosterTableRow({
   options,
   draft,
   onDraftChange,
-  onRemove,
   onToggleHidden,
   busy,
   anyBusy,
   dirty,
   failed,
-  showHideToggle,
-  isScheduled,
+  multiVariant,
 }: RosterRowProps) {
   const row = useRowEdit({
     product,
-    canEdit,
     draft,
     onDraftChange,
-    onRemove,
     busy,
   });
   const label = productLabel(product);
@@ -639,15 +640,17 @@ function RosterTableRow({
           </div>
         )}
       </td>
-      <td className="px-3 py-3">
-        {canEdit ? (
-          <CategorySelect row={row} product={product} options={options} />
-        ) : (
-          <span className={readOnlyCellClass}>
-            {categoryText(product.category)}
-          </span>
-        )}
-      </td>
+      {multiVariant ? null : (
+        <td className="px-3 py-3">
+          {canEdit ? (
+            <CategorySelect row={row} product={product} options={options} />
+          ) : (
+            <span className={readOnlyCellClass}>
+              {categoryText(product.category)}
+            </span>
+          )}
+        </td>
+      )}
       <td className="px-3 py-3">
         <span className="font-mono text-emerald-600">
           {product.availableStock ?? "—"}
@@ -710,35 +713,18 @@ function RosterTableRow({
         )}
       </td>
       <td className="py-3 pr-4 pl-2 text-right">
-        {canEdit && (showHideToggle || isScheduled) && (
-          <div className="flex items-center justify-end gap-1">
-            {showHideToggle && (
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                className="dark:hover:bg-input/40 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
-                isLoading={busy}
-                disabled={anyBusy}
-                aria-label={product.hidden ? "Tampilkan lagi" : "Sembunyikan"}
-                onClick={() => onToggleHidden(product)}
-              >
-                {product.hidden ? <EyeIcon /> : <EyeSlashIcon />}
-              </Button>
-            )}
-            {isScheduled && (
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                className="text-neutral-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
-                isLoading={row.removing}
-                disabled={!row.canRemove}
-                aria-label={`Hapus ${label}`}
-                onClick={row.handleRemove}
-              >
-                <TrashIcon />
-              </Button>
-            )}
-          </div>
+        {canEdit && (
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            className="dark:hover:bg-input/40 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
+            isLoading={busy}
+            disabled={anyBusy}
+            aria-label={product.hidden ? "Tampilkan lagi" : "Sembunyikan"}
+            onClick={() => onToggleHidden(product)}
+          >
+            {product.hidden ? <EyeIcon /> : <EyeSlashIcon />}
+          </Button>
         )}
       </td>
     </tr>
@@ -752,21 +738,17 @@ function RosterCard({
   options,
   draft,
   onDraftChange,
-  onRemove,
   onToggleHidden,
   busy,
   anyBusy,
   dirty,
   failed,
-  showHideToggle,
-  isScheduled,
+  multiVariant,
 }: RosterRowProps) {
   const row = useRowEdit({
     product,
-    canEdit,
     draft,
     onDraftChange,
-    onRemove,
     busy,
   });
   const label = productLabel(product);
@@ -802,34 +784,19 @@ function RosterCard({
             )}
           </div>
         </div>
-        {canEdit && (showHideToggle || isScheduled) && (
+        {canEdit && (
           <div className="flex shrink-0 items-center gap-1">
-            {showHideToggle && (
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                className="dark:hover:bg-input/40 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
-                isLoading={busy}
-                disabled={anyBusy}
-                aria-label={product.hidden ? "Tampilkan lagi" : "Sembunyikan"}
-                onClick={() => onToggleHidden(product)}
-              >
-                {product.hidden ? <EyeIcon /> : <EyeSlashIcon />}
-              </Button>
-            )}
-            {isScheduled && (
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                className="text-neutral-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
-                isLoading={row.removing}
-                disabled={!row.canRemove}
-                aria-label={`Hapus ${label}`}
-                onClick={row.handleRemove}
-              >
-                <TrashIcon />
-              </Button>
-            )}
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="dark:hover:bg-input/40 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
+              isLoading={busy}
+              disabled={anyBusy}
+              aria-label={product.hidden ? "Tampilkan lagi" : "Sembunyikan"}
+              onClick={() => onToggleHidden(product)}
+            >
+              {product.hidden ? <EyeIcon /> : <EyeSlashIcon />}
+            </Button>
           </div>
         )}
       </div>
@@ -837,23 +804,27 @@ function RosterCard({
       {canEdit ? (
         <>
           <div className="grid grid-cols-2 gap-2 text-xs">
-            <div>
-              <span className="block font-mono text-[9px] text-neutral-500 uppercase">
-                Kategori
-              </span>
-              <CategorySelect
-                row={row}
-                product={product}
-                options={options}
-                fullWidth
-              />
-            </div>
-            <div>
-              <span className="block font-mono text-[9px] text-neutral-500 uppercase">
-                Tipe
-              </span>
-              <TypeSelect row={row} product={product} fullWidth />
-            </div>
+            {!multiVariant && (
+              <>
+                <div>
+                  <span className="block font-mono text-[9px] text-neutral-500 uppercase">
+                    Kategori
+                  </span>
+                  <CategorySelect
+                    row={row}
+                    product={product}
+                    options={options}
+                    fullWidth
+                  />
+                </div>
+                <div>
+                  <span className="block font-mono text-[9px] text-neutral-500 uppercase">
+                    Tipe
+                  </span>
+                  <TypeSelect row={row} product={product} fullWidth />
+                </div>
+              </>
+            )}
             <div>
               <span className="block font-mono text-[9px] text-neutral-500 uppercase">
                 Kuota
@@ -910,7 +881,11 @@ function RosterCard({
               ["Min. Pesanan", String(product.minOrder)],
               ["Harga Flash (Rp)", String(product.flashPrice)],
             ] as const
-          ).map(([key, value]) => (
+          )
+            .filter(
+              ([key]) => !multiVariant || (key !== "Kategori" && key !== "Tipe"),
+            )
+            .map(([key, value]) => (
             <div key={key}>
               <dt className="font-mono text-[9px] text-neutral-500 uppercase">
                 {key}
@@ -918,6 +893,239 @@ function RosterCard({
               <dd className={`${readOnlyCellClass} font-bold`}>{value}</dd>
             </div>
           ))}
+        </dl>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Edit state for a multi-variant group header. The header mirrors the FIRST
+ * variant's draft and fans every category/type change out to all variants of
+ * the group — a group shares one category and one type (Task 3).
+ */
+function useGroupHeader({
+  group,
+  drafts,
+  onDraftChange,
+  busy,
+}: {
+  group: ProductGroup<SessionProduct>;
+  drafts: ReadonlyMap<number, RowDraft>;
+  onDraftChange: (itemId: number, next: RowDraft) => void;
+  busy: boolean;
+}) {
+  // A group always has at least one variant — groupByProduct only creates a
+  // group from a seen row, and callers render this header for multi-variant
+  // groups only.
+  const first = group.variants[0]!;
+  const row = useRowEdit({
+    product: first,
+    draft: drafts.get(first.itemId) ?? defaultDraft(first),
+    onDraftChange: (_itemId, next) => {
+      for (const variant of group.variants) {
+        const current = drafts.get(variant.itemId) ?? defaultDraft(variant);
+        onDraftChange(variant.itemId, {
+          ...current,
+          category: next.category,
+          type: next.type,
+        });
+      }
+    },
+    busy,
+  });
+  return {
+    row,
+    first,
+    summary: summarizeGroup(group.variants),
+  };
+}
+
+/**
+ * Desktop collapsible group header `<tr>` (one per multi-variant product):
+ * chevron, first variant's thumbnail, item-group label, `N varian · M tampil ·
+ * total kuota Q` summary, and the shared category/type selects. The selects
+ * read the first variant's draft and fan each change out to every variant.
+ */
+function RosterGroupHeaderRow({
+  group,
+  canEdit,
+  options,
+  drafts,
+  onDraftChange,
+  busy,
+  expanded,
+  onToggleCollapsed,
+}: {
+  group: ProductGroup<SessionProduct>;
+  canEdit: boolean;
+  options: string[];
+  drafts: ReadonlyMap<number, RowDraft>;
+  onDraftChange: (itemId: number, next: RowDraft) => void;
+  busy: boolean;
+  expanded: boolean;
+  onToggleCollapsed: () => void;
+}) {
+  const { row, first, summary } = useGroupHeader({
+    group,
+    drafts,
+    onDraftChange,
+    busy,
+  });
+
+  return (
+    <tr className="dark:border-border border-b border-neutral-100 bg-muted/40">
+      {/* colSpan spans every table column (image, product, category, stock,
+          quota, claimed, min order, flash price, actions). */}
+      <td colSpan={9} className="px-4 py-2">
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-label={
+              expanded
+                ? `Sembunyikan varian ${group.productName}`
+                : `Tampilkan varian ${group.productName}`
+            }
+            onClick={onToggleCollapsed}
+            className="text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-100"
+          >
+            <CaretDown
+              weight="bold"
+              className={cn(
+                "block size-4 transition-transform",
+                !expanded && "-rotate-90",
+              )}
+            />
+          </button>
+          <RosterThumb product={first} />
+          <div className="min-w-0">
+            <div className="line-clamp-1 text-xs font-bold text-neutral-950 dark:text-neutral-50">
+              {group.productName}
+            </div>
+            <div className="font-mono text-[10px] text-neutral-400">
+              {summary.variantCount} varian · {summary.visibleCount} tampil ·
+              total kuota {summary.totalQuota}
+            </div>
+          </div>
+          {canEdit ? (
+            <div className="ml-auto flex shrink-0 items-center gap-2">
+              <CategorySelect row={row} product={first} options={options} />
+              <TypeSelect row={row} product={first} />
+            </div>
+          ) : (
+            <span className={`${readOnlyCellClass} ml-auto`}>
+              {categoryText(first.category)} ·{" "}
+              {PRODUCT_TYPE_LABELS[first.type]}
+            </span>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+}
+
+/**
+ * Mobile collapsible group header card: the same chevron/thumb/summary/selects
+ * stacked above the indented variant cards.
+ */
+function RosterGroupHeaderCard({
+  group,
+  canEdit,
+  options,
+  drafts,
+  onDraftChange,
+  busy,
+  expanded,
+  onToggleCollapsed,
+}: {
+  group: ProductGroup<SessionProduct>;
+  canEdit: boolean;
+  options: string[];
+  drafts: ReadonlyMap<number, RowDraft>;
+  onDraftChange: (itemId: number, next: RowDraft) => void;
+  busy: boolean;
+  expanded: boolean;
+  onToggleCollapsed: () => void;
+}) {
+  const { row, first, summary } = useGroupHeader({
+    group,
+    drafts,
+    onDraftChange,
+    busy,
+  });
+
+  return (
+    <div className="bg-muted/40 p-4">
+      <div className="flex items-start gap-2.5">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-label={
+            expanded
+              ? `Sembunyikan varian ${group.productName}`
+              : `Tampilkan varian ${group.productName}`
+          }
+          onClick={onToggleCollapsed}
+          className="mt-1 shrink-0 text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-100"
+        >
+          <CaretDown
+            weight="bold"
+            className={cn(
+              "block size-4 transition-transform",
+              !expanded && "-rotate-90",
+            )}
+          />
+        </button>
+        <RosterThumb product={first} size="card" />
+        <div className="min-w-0">
+          <h4 className="line-clamp-1 text-xs font-bold text-neutral-950 dark:text-neutral-50">
+            {group.productName}
+          </h4>
+          <p className="font-mono text-[10px] text-neutral-400">
+            {summary.variantCount} varian · {summary.visibleCount} tampil ·
+            total kuota {summary.totalQuota}
+          </p>
+        </div>
+      </div>
+      {canEdit ? (
+        <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
+          <div>
+            <span className="block font-mono text-[9px] text-neutral-500 uppercase">
+              Kategori
+            </span>
+            <CategorySelect
+              row={row}
+              product={first}
+              options={options}
+              fullWidth
+            />
+          </div>
+          <div>
+            <span className="block font-mono text-[9px] text-neutral-500 uppercase">
+              Tipe
+            </span>
+            <TypeSelect row={row} product={first} fullWidth />
+          </div>
+        </div>
+      ) : (
+        <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
+          <div>
+            <dt className="font-mono text-[9px] text-neutral-500 uppercase">
+              Kategori
+            </dt>
+            <dd className={`${readOnlyCellClass} font-bold`}>
+              {categoryText(first.category)}
+            </dd>
+          </div>
+          <div>
+            <dt className="font-mono text-[9px] text-neutral-500 uppercase">
+              Tipe
+            </dt>
+            <dd className={`${readOnlyCellClass} font-bold`}>
+              {PRODUCT_TYPE_LABELS[first.type]}
+            </dd>
+          </div>
         </dl>
       )}
     </div>
@@ -974,13 +1182,19 @@ function ProductPicker({
   initialProducts: SessionProduct[];
 }) {
   // The pure edit window (Task 3): SCHEDULED + live statuses editable, ENDED
-  // frozen. Hide/show only makes sense once the sale is live; trash stays
-  // SCHEDULED-only (an activated session must never lose a referenced row).
+  // frozen. Hide/show (the eye toggle) is available in every editable status;
+  // removal lives in the picker's pre-launch un-add, never in the roster.
   const canEdit = canEditProducts(sessionStatus);
   const isLive = sessionStatus === "ACTIVE" || sessionStatus === "PAUSED";
-  const isScheduled = sessionStatus === "SCHEDULED";
 
   const [products, setProducts] = useState<SessionProduct[]>(initialProducts);
+  // Product groups (Task 3): variants sharing a Jubelio group id collapse under
+  // one header. Start every initial group collapsed; a group with any dirty or
+  // failed variant renders expanded, and groups added later start expanded.
+  const groups = useMemo(() => groupByProduct(products), [products]);
+  const [collapsed, setCollapsed] = useState<Set<string>>(
+    () => new Set(groupByProduct(initialProducts).map((g) => g.key)),
+  );
   const [pickerOpen, setPickerOpen] = useState(false);
   const [search, setSearch] = useState("");
   /** The full catalog loads once per mount — the route serves a 60 s server
@@ -1020,6 +1234,29 @@ function ProductPicker({
       const copy = new Map(prev);
       copy.set(itemId, next);
       return copy;
+    });
+  }
+
+  /** A multi-variant group renders expanded unless the user collapsed it AND
+   *  no variant is waiting on the Save bar (dirty or failed). */
+  function isGroupExpanded(
+    key: string,
+    variants: readonly SessionProduct[],
+  ): boolean {
+    if (!collapsed.has(key)) return true;
+    return variants.some(
+      (v) => dirtyIds.has(v.itemId) || failedItems.has(v.itemId),
+    );
+  }
+
+  /** Collapse-toggle keyed off the VISUAL state, so the dirty/failed override
+   *  can never leave the membership inverted (Task 3). */
+  function toggleCollapse(key: string, currentlyExpanded: boolean) {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (currentlyExpanded) next.add(key);
+      else next.delete(key);
+      return next;
     });
   }
 
@@ -1590,7 +1827,10 @@ function ProductPicker({
         </Dialog>
       )}
 
-      <Panel title="Roster Produk" count={`${products.length} produk siap`}>
+      <Panel
+        title="Roster Produk"
+        count={`${groups.length} produk · ${products.length} varian`}
+      >
         {canEdit && products.length > 0 && (
           <p className="dark:border-border dark:bg-input/30 border-b border-neutral-100 bg-neutral-50/70 px-4 py-2 text-xs text-neutral-500 dark:text-neutral-400">
             Atur Kategori, Kuota, dan Min. Pesanan per produk.
@@ -1636,48 +1876,133 @@ function ProductPicker({
                   </tr>
                 </thead>
                 <tbody className="dark:divide-border divide-y divide-neutral-100 font-medium">
-                  {products.map((p) => (
-                    <RosterTableRow
-                      key={p.itemId}
-                      product={p}
-                      canEdit={canEdit}
-                      options={categories}
-                      draft={drafts.get(p.itemId) ?? defaultDraft(p)}
-                      onDraftChange={updateDraft}
-                      onRemove={remove}
-                      onToggleHidden={toggleHidden}
-                      busy={busyItem === p.itemId || savingAll}
-                      anyBusy={busyItem !== null || savingAll}
-                      dirty={dirtyIds.has(p.itemId)}
-                      failed={failedItems.has(p.itemId)}
-                      showHideToggle={canEdit && isLive}
-                      isScheduled={isScheduled}
-                    />
-                  ))}
+                  {groups.map((group) => {
+                    if (group.variants.length === 1) {
+                      // Single-variant groups render today's row — no header,
+                      // and category/type stay on the row.
+                      const v = group.variants[0];
+                      return (
+                        <RosterTableRow
+                          key={v.itemId}
+                          product={v}
+                          canEdit={canEdit}
+                          options={categories}
+                          draft={drafts.get(v.itemId) ?? defaultDraft(v)}
+                          onDraftChange={updateDraft}
+                          onToggleHidden={toggleHidden}
+                          busy={busyItem === v.itemId || savingAll}
+                          anyBusy={busyItem !== null || savingAll}
+                          dirty={dirtyIds.has(v.itemId)}
+                          failed={failedItems.has(v.itemId)}
+                          multiVariant={false}
+                        />
+                      );
+                    }
+                    const expanded = isGroupExpanded(
+                      group.key,
+                      group.variants,
+                    );
+                    return (
+                      <Fragment key={group.key}>
+                        <RosterGroupHeaderRow
+                          group={group}
+                          canEdit={canEdit}
+                          options={categories}
+                          drafts={drafts}
+                          onDraftChange={updateDraft}
+                          busy={busyItem !== null || savingAll}
+                          expanded={expanded}
+                          onToggleCollapsed={() =>
+                            toggleCollapse(group.key, expanded)
+                          }
+                        />
+                        {expanded &&
+                          group.variants.map((v) => (
+                            <RosterTableRow
+                              key={v.itemId}
+                              product={v}
+                              canEdit={canEdit}
+                              options={categories}
+                              draft={drafts.get(v.itemId) ?? defaultDraft(v)}
+                              onDraftChange={updateDraft}
+                              onToggleHidden={toggleHidden}
+                              busy={busyItem === v.itemId || savingAll}
+                              anyBusy={busyItem !== null || savingAll}
+                              dirty={dirtyIds.has(v.itemId)}
+                              failed={failedItems.has(v.itemId)}
+                              multiVariant
+                            />
+                          ))}
+                      </Fragment>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
 
             {/* Mobile card roster (design.html:351-416) */}
             <div className="dark:divide-border divide-y divide-neutral-100 md:hidden">
-              {products.map((p) => (
-                <RosterCard
-                  key={p.itemId}
-                  product={p}
-                  canEdit={canEdit}
-                  options={categories}
-                  draft={drafts.get(p.itemId) ?? defaultDraft(p)}
-                  onDraftChange={updateDraft}
-                  onRemove={remove}
-                  onToggleHidden={toggleHidden}
-                  busy={busyItem === p.itemId || savingAll}
-                  anyBusy={busyItem !== null || savingAll}
-                  dirty={dirtyIds.has(p.itemId)}
-                  failed={failedItems.has(p.itemId)}
-                  showHideToggle={canEdit && isLive}
-                  isScheduled={isScheduled}
-                />
-              ))}
+              {groups.map((group) => {
+                if (group.variants.length === 1) {
+                  const v = group.variants[0];
+                  return (
+                    <RosterCard
+                      key={v.itemId}
+                      product={v}
+                      canEdit={canEdit}
+                      options={categories}
+                      draft={drafts.get(v.itemId) ?? defaultDraft(v)}
+                      onDraftChange={updateDraft}
+                      onToggleHidden={toggleHidden}
+                      busy={busyItem === v.itemId || savingAll}
+                      anyBusy={busyItem !== null || savingAll}
+                      dirty={dirtyIds.has(v.itemId)}
+                      failed={failedItems.has(v.itemId)}
+                      multiVariant={false}
+                    />
+                  );
+                }
+                const expanded = isGroupExpanded(group.key, group.variants);
+                return (
+                  <div
+                    key={group.key}
+                    className="dark:divide-border divide-y divide-neutral-100"
+                  >
+                    <RosterGroupHeaderCard
+                      group={group}
+                      canEdit={canEdit}
+                      options={categories}
+                      drafts={drafts}
+                      onDraftChange={updateDraft}
+                      busy={busyItem !== null || savingAll}
+                      expanded={expanded}
+                      onToggleCollapsed={() =>
+                        toggleCollapse(group.key, expanded)
+                      }
+                    />
+                    {expanded && (
+                      <div className="dark:divide-border divide-y divide-neutral-100 pl-5">
+                        {group.variants.map((v) => (
+                          <RosterCard
+                            key={v.itemId}
+                            product={v}
+                            canEdit={canEdit}
+                            options={categories}
+                            draft={drafts.get(v.itemId) ?? defaultDraft(v)}
+                            onDraftChange={updateDraft}
+                            onToggleHidden={toggleHidden}
+                            busy={busyItem === v.itemId || savingAll}
+                            anyBusy={busyItem !== null || savingAll}
+                            dirty={dirtyIds.has(v.itemId)}
+                            failed={failedItems.has(v.itemId)}
+                            multiVariant
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
 
             {/* Roster's single Save bar (spec Goal 3): replaces every per-row
