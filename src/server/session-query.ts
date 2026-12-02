@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { cache } from "react";
 
+import { groupKey } from "@/server/product-groups";
 import { flashSessions, sessionProducts } from "@/server/db/schema";
 import type * as schema from "@/server/db/schema";
 
@@ -45,8 +46,10 @@ export type SessionKpis = {
 
 /**
  * KPI tiles for the primary ACTIVE session: one pass over its `sessionProducts`
- * rows. `estimatedGmv` is `Σ flashPrice × claimed` — revenue already reserved,
- * not quota at full price.
+ * rows. `productCount` counts distinct product groups (`groupKey`) — variants of
+ * one group add once, and every row counts no matter its visibility, matching
+ * the roster. `estimatedGmv` is `Σ flashPrice × claimed` — revenue already
+ * reserved, not quota at full price; quota/claimed/GMV still sum per row.
  *
  * Returns `null` when there is no ACTIVE session so the caller can hide the
  * tile row entirely instead of rendering a wall of zeros.
@@ -62,13 +65,18 @@ export async function getSessionKpis(
     .from(sessionProducts)
     .where(eq(sessionProducts.sessionId, session.id));
 
-  return products.reduce<SessionKpis>(
-    (kpi, product) => ({
-      productCount: kpi.productCount + 1,
-      totalQuota: kpi.totalQuota + product.sessionQuota,
-      totalClaimed: kpi.totalClaimed + product.claimed,
-      estimatedGmv: kpi.estimatedGmv + product.flashPrice * product.claimed,
-    }),
-    { productCount: 0, totalQuota: 0, totalClaimed: 0, estimatedGmv: 0 },
+  const groupKeys = new Set<string>();
+  const { totalQuota, totalClaimed, estimatedGmv } = products.reduce(
+    (kpi, product) => {
+      groupKeys.add(groupKey(product));
+      return {
+        totalQuota: kpi.totalQuota + product.sessionQuota,
+        totalClaimed: kpi.totalClaimed + product.claimed,
+        estimatedGmv: kpi.estimatedGmv + product.flashPrice * product.claimed,
+      };
+    },
+    { totalQuota: 0, totalClaimed: 0, estimatedGmv: 0 },
   );
+
+  return { productCount: groupKeys.size, totalQuota, totalClaimed, estimatedGmv };
 }

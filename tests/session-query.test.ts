@@ -19,6 +19,8 @@ type SessionRow = {
 
 type ProductRow = {
   id: string;
+  itemId: number;
+  itemGroupId: number | null;
   flashPrice: number;
   claimed: number;
   sessionQuota: number;
@@ -106,8 +108,8 @@ const SCHEDULED: SessionRow = {
 };
 
 const PRODUCTS: ProductRow[] = [
-  { id: "p-1", flashPrice: 85000, claimed: 3, sessionQuota: 50 },
-  { id: "p-2", flashPrice: 159000, claimed: 1, sessionQuota: 25 },
+  { id: "p-1", itemId: 11, itemGroupId: null, flashPrice: 85000, claimed: 3, sessionQuota: 50 },
+  { id: "p-2", itemId: 12, itemGroupId: null, flashPrice: 159000, claimed: 1, sessionQuota: 25 },
 ];
 
 describe("getPrimaryActiveSession", () => {
@@ -167,6 +169,19 @@ describe("getSessionKpis", () => {
     expect(predicatesFor(captured, sessionProducts)).toEqual([
       toQuery(eq(sessionProducts.sessionId, OLDER_ACTIVE.id)),
     ]);
+  });
+
+  it("counts distinct product groups, not variant rows", async () => {
+    const db = makeDbMock({
+      sessions: [OLDER_ACTIVE],
+      products: [
+        { id: "p-1", itemId: 11, flashPrice: 1000, claimed: 0, sessionQuota: 10, itemGroupId: 1868 },
+        { id: "p-2", itemId: 12, flashPrice: 1000, claimed: 0, sessionQuota: 10, itemGroupId: 1868 },
+        { id: "p-3", itemId: 21, flashPrice: 1000, claimed: 0, sessionQuota: 10, itemGroupId: null },
+        { id: "p-4", itemId: 22, flashPrice: 1000, claimed: 0, sessionQuota: 10, itemGroupId: 2000 },
+      ],
+    });
+    await expect(getSessionKpis(db)).resolves.toMatchObject({ productCount: 3 });
   });
 
   it("returns zeroed KPIs when the ACTIVE session has no products", async () => {

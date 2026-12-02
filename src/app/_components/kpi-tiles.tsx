@@ -102,7 +102,7 @@ function KpiRow({ kpis }: { kpis: SessionKpis }) {
         <KpiTile
           label="PRODUK DIDAFTARKAN"
           value={String(kpis.productCount)}
-          unit="SKU"
+          unit="Produk"
         />
         <KpiTile
           label="TOTAL KUOTA"
