@@ -10,7 +10,7 @@ import {
   pillIdFor,
 } from "./category-pills";
 import { CountdownTimer } from "./countdown-timer";
-import { ProductCard, type StorefrontProduct } from "./product-card";
+import { ProductCard, type StorefrontProductGroup } from "./product-card";
 import { MobileCartBar } from "./mobile-cart-bar";
 
 type ActiveSession = {
@@ -24,27 +24,37 @@ type ActiveSession = {
 
 type StorefrontViewProps = {
   session: ActiveSession;
-  products: StorefrontProduct[];
+  /** Product groups (Task 6) — one card renders per group, so the grid maps
+   *  groups, not raw session-product rows. */
+  groups: StorefrontProductGroup[];
 };
 
 /**
  * Interactive storefront body — urgency banner + category filter + product
  * grid live on the client, session/products are fetched (server components)
- * and passed in. G13: page container uses `flex-1 space-y-6 p-4 md:p-6`.
+ * and passed in as product GROUPS (Task 6: one card per group). G13: page
+ * container uses `flex-1 space-y-6 p-4 md:p-6`.
  * The cart drawer is NOT mounted here anymore — `(storefront)/layout` owns the
  * single instance so `/orders` keeps a cart entry point too.
  */
-function StorefrontView({ session, products }: StorefrontViewProps) {
+function StorefrontView({ session, groups }: StorefrontViewProps) {
   const [activePill, setActivePill] = useState(ALL_PILL_ID);
 
-  const pills = useMemo(() => derivePills(products), [products]);
+  // Pills derive from each group's FIRST variant category — a group shares
+  // one category across its variants (the admin roster edits it per group).
+  const pills = useMemo(
+    () => derivePills(groups.map((g) => g.variants[0]!)),
+    [groups],
+  );
 
+  // Category filter keeps a WHOLE group when its first variant category
+  // matches the active pill (the query already excluded hidden rows).
   const filtered = useMemo(
     () =>
       activePill === ALL_PILL_ID
-        ? products
-        : products.filter((p) => pillIdFor(p.category) === activePill),
-    [products, activePill],
+        ? groups
+        : groups.filter((g) => pillIdFor(g.variants[0]!.category) === activePill),
+    [groups, activePill],
   );
 
   const endTime = session.endTime;
@@ -90,8 +100,8 @@ function StorefrontView({ session, products }: StorefrontViewProps) {
         </p>
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-          {filtered.map((product) => (
-            <ProductCard key={product.id} product={product} />
+          {filtered.map((group) => (
+            <ProductCard key={group.key} group={group} />
           ))}
         </div>
       )}
