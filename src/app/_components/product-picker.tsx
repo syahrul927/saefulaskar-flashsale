@@ -9,6 +9,7 @@ import {
   FloppyDiskIcon,
   MagnifyingGlassIcon,
   PackageIcon,
+  TrashIcon,
 } from "@phosphor-icons/react";
 import { cn } from "cn";
 import { toast } from "sonner";
@@ -29,6 +30,16 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Panel } from "@/app/_components/panel";
@@ -608,10 +619,14 @@ function TypeSelect({
 type RosterRowProps = {
   product: SessionProduct;
   canEdit: boolean;
+  /** Product-level removal is SCHEDULED-only; live/ended rows keep hide only. */
+  canDelete: boolean;
   options: string[];
   draft: RowDraft;
   onDraftChange: (itemId: number, next: RowDraft) => void;
   onToggleHidden: (product: SessionProduct) => void;
+  /** Opens the confirm dialog for this product (single-variant group). */
+  onRemove?: () => void;
   /** Another request touches this row (hide in flight / batch saving). */
   busy: boolean;
   /** Any row operation is in flight — blocks this row's instant buttons. */
@@ -628,10 +643,12 @@ type RosterRowProps = {
 function RosterTableRow({
   product,
   canEdit,
+  canDelete,
   options,
   draft,
   onDraftChange,
   onToggleHidden,
+  onRemove,
   busy,
   anyBusy,
   dirty,
@@ -669,20 +686,35 @@ function RosterTableRow({
         )}
       </td>
       {multiVariant ? (
-        /* 9-column grid is fixed (thead + header colSpan): a multi-variant
-           child moves its category/type to the group header, but a null cell
-           would shift every later column one slot left. Empty placeholder. */
-        <td className="px-3 py-3" aria-hidden="true" />
+        /* 10-column grid is fixed (thead + group header cells): a
+           multi-variant child moves category/type to the group header, but a
+           null cell would shift every later column one slot left. Empty
+           placeholders keep the grid. */
+        <>
+          <td className="px-3 py-3" aria-hidden="true" />
+          <td className="px-3 py-3" aria-hidden="true" />
+        </>
       ) : (
-        <td className="px-3 py-3">
-          {canEdit ? (
-            <CategorySelect row={row} product={product} options={options} />
-          ) : (
-            <span className={readOnlyCellClass}>
-              {categoryText(product.category)}
-            </span>
-          )}
-        </td>
+        <>
+          <td className="px-3 py-3">
+            {canEdit ? (
+              <CategorySelect row={row} product={product} options={options} />
+            ) : (
+              <span className={readOnlyCellClass}>
+                {categoryText(product.category)}
+              </span>
+            )}
+          </td>
+          <td className="px-3 py-3">
+            {canEdit ? (
+              <TypeSelect row={row} product={product} />
+            ) : (
+              <span className={readOnlyCellClass}>
+                {PRODUCT_TYPE_LABELS[product.type]}
+              </span>
+            )}
+          </td>
+        </>
       )}
       <td className="px-3 py-3">
         <span className="font-mono text-emerald-600">
@@ -746,19 +778,33 @@ function RosterTableRow({
         )}
       </td>
       <td className="py-3 pr-4 pl-2 text-right">
-        {canEdit && (
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            className="dark:hover:bg-input/40 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
-            isLoading={busy}
-            disabled={anyBusy}
-            aria-label={product.hidden ? "Tampilkan lagi" : "Sembunyikan"}
-            onClick={() => onToggleHidden(product)}
-          >
-            {product.hidden ? <EyeIcon /> : <EyeSlashIcon />}
-          </Button>
-        )}
+        <div className="flex items-center justify-end gap-1">
+          {canEdit && (
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="dark:hover:bg-input/40 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
+              isLoading={busy}
+              disabled={anyBusy}
+              aria-label={product.hidden ? "Tampilkan lagi" : "Sembunyikan"}
+              onClick={() => onToggleHidden(product)}
+            >
+              {product.hidden ? <EyeIcon /> : <EyeSlashIcon />}
+            </Button>
+          )}
+          {canDelete && (
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="dark:hover:bg-destructive/20 text-neutral-400 hover:bg-red-50 hover:text-red-600 dark:hover:text-red-400"
+              disabled={anyBusy}
+              aria-label={`Hapus ${label} dari sesi`}
+              onClick={onRemove}
+            >
+              <TrashIcon />
+            </Button>
+          )}
+        </div>
       </td>
     </tr>
   );
@@ -768,10 +814,12 @@ function RosterTableRow({
 function RosterCard({
   product,
   canEdit,
+  canDelete,
   options,
   draft,
   onDraftChange,
   onToggleHidden,
+  onRemove,
   busy,
   anyBusy,
   dirty,
@@ -830,6 +878,18 @@ function RosterCard({
             >
               {product.hidden ? <EyeIcon /> : <EyeSlashIcon />}
             </Button>
+            {canDelete && (
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                className="dark:hover:bg-destructive/20 text-neutral-400 hover:bg-red-50 hover:text-red-600 dark:hover:text-red-400"
+                disabled={anyBusy}
+                aria-label={`Hapus ${label} dari sesi`}
+                onClick={onRemove}
+              >
+                <TrashIcon />
+              </Button>
+            )}
           </div>
         )}
       </div>
@@ -983,18 +1043,22 @@ function useGroupHeader({
 function RosterGroupHeaderRow({
   group,
   canEdit,
+  canDelete,
   options,
   drafts,
   onDraftChange,
+  onRemove,
   busy,
   expanded,
   onToggleCollapsed,
 }: {
   group: ProductGroup<SessionProduct>;
   canEdit: boolean;
+  canDelete: boolean;
   options: string[];
   drafts: ReadonlyMap<number, RowDraft>;
   onDraftChange: (itemId: number, next: RowDraft) => void;
+  onRemove: () => void;
   busy: boolean;
   expanded: boolean;
   onToggleCollapsed: () => void;
@@ -1007,10 +1071,8 @@ function RosterGroupHeaderRow({
   });
 
   return (
-    <tr className="dark:border-border border-b border-neutral-100 bg-muted/40">
-      {/* colSpan spans every table column (image, product, category, stock,
-          quota, claimed, min order, flash price, actions). */}
-      <td colSpan={9} className="px-4 py-2">
+    <tr className="dark:border-border bg-muted/40 border-b border-neutral-100">
+      <td className="py-2 pr-2 pl-4">
         <div className="flex items-center gap-2.5">
           <button
             type="button"
@@ -1032,27 +1094,56 @@ function RosterGroupHeaderRow({
             />
           </button>
           <RosterThumb product={first} />
-          <div className="min-w-0">
-            <div className="line-clamp-1 text-xs font-bold text-neutral-950 dark:text-neutral-50">
-              {group.productName}
-            </div>
-            <div className="font-mono text-[10px] text-neutral-400">
-              {summary.variantCount} varian · {summary.visibleCount} tampil ·
-              total kuota {summary.totalQuota}
-            </div>
-          </div>
-          {canEdit ? (
-            <div className="ml-auto flex shrink-0 items-center gap-2">
-              <CategorySelect row={row} product={first} options={options} />
-              <TypeSelect row={row} product={first} />
-            </div>
-          ) : (
-            <span className={`${readOnlyCellClass} ml-auto`}>
-              {categoryText(first.category)} ·{" "}
-              {PRODUCT_TYPE_LABELS[first.type]}
-            </span>
-          )}
         </div>
+      </td>
+      <td className="py-2 pr-3">
+        <div className="line-clamp-1 text-xs font-bold text-neutral-950 dark:text-neutral-50">
+          {group.productName}
+        </div>
+        <div className="font-mono text-[10px] text-neutral-400">
+          {summary.variantCount} varian · {summary.visibleCount} tampil
+        </div>
+      </td>
+      <td className="px-3 py-2">
+        {canEdit ? (
+          <CategorySelect row={row} product={first} options={options} />
+        ) : (
+          <span className={readOnlyCellClass}>
+            {categoryText(first.category)}
+          </span>
+        )}
+      </td>
+      <td className="px-3 py-2">
+        {canEdit ? (
+          <TypeSelect row={row} product={first} />
+        ) : (
+          <span className={readOnlyCellClass}>
+            {PRODUCT_TYPE_LABELS[first.type]}
+          </span>
+        )}
+      </td>
+      <td className="px-3 py-2" aria-hidden="true" />
+      <td className="px-3 py-2">
+        <span className={`${readOnlyCellClass} tabular-nums`}>
+          {summary.totalQuota}
+        </span>
+      </td>
+      <td className="px-3 py-2" aria-hidden="true" />
+      <td className="px-3 py-2" aria-hidden="true" />
+      <td className="px-3 py-2" aria-hidden="true" />
+      <td className="py-2 pr-4 pl-2 text-right">
+        {canDelete && (
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            className="dark:hover:bg-destructive/20 text-neutral-400 hover:bg-red-50 hover:text-red-600 dark:hover:text-red-400"
+            disabled={busy}
+            aria-label={`Hapus ${group.productName} dari sesi`}
+            onClick={onRemove}
+          >
+            <TrashIcon />
+          </Button>
+        )}
       </td>
     </tr>
   );
@@ -1065,18 +1156,22 @@ function RosterGroupHeaderRow({
 function RosterGroupHeaderCard({
   group,
   canEdit,
+  canDelete,
   options,
   drafts,
   onDraftChange,
+  onRemove,
   busy,
   expanded,
   onToggleCollapsed,
 }: {
   group: ProductGroup<SessionProduct>;
   canEdit: boolean;
+  canDelete: boolean;
   options: string[];
   drafts: ReadonlyMap<number, RowDraft>;
   onDraftChange: (itemId: number, next: RowDraft) => void;
+  onRemove: () => void;
   busy: boolean;
   expanded: boolean;
   onToggleCollapsed: () => void;
@@ -1120,6 +1215,18 @@ function RosterGroupHeaderCard({
             total kuota {summary.totalQuota}
           </p>
         </div>
+        {canDelete && (
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            className="dark:hover:bg-destructive/20 ml-auto shrink-0 text-neutral-400 hover:bg-red-50 hover:text-red-600 dark:hover:text-red-400"
+            disabled={busy}
+            aria-label={`Hapus ${group.productName} dari sesi`}
+            onClick={onRemove}
+          >
+            <TrashIcon />
+          </Button>
+        )}
       </div>
       {canEdit ? (
         <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
@@ -1219,6 +1326,9 @@ function ProductPicker({
   // removal lives in the picker's pre-launch un-add, never in the roster.
   const canEdit = canEditProducts(sessionStatus);
   const isLive = sessionStatus === "ACTIVE" || sessionStatus === "PAUSED";
+  /** Product-level removal mirrors the DELETE route: SCHEDULED only. Live
+   *  sessions keep the hide flag; ended sessions are a frozen record. */
+  const canDelete = canEdit && !isLive;
 
   const [products, setProducts] = useState<SessionProduct[]>(initialProducts);
   // Product groups (Task 3): variants sharing a Jubelio group id collapse under
@@ -1247,6 +1357,15 @@ function ProductPicker({
    *  keyed by `group.key` — one group POST spans every variant, so a single
    *  itemId busy-state would be meaningless. */
   const [busyGroup, setBusyGroup] = useState<string | null>(null);
+  /** Product-level removal waiting on the confirm dialog. `items` is every
+   *  roster row the action deletes: one row for a single-variant product, all
+   *  variants for a group (Task: product action, variant stays hide-only). */
+  const [pendingRemove, setPendingRemove] = useState<{
+    label: string;
+    items: SessionProduct[];
+  } | null>(null);
+  /** Confirm-dialog delete in flight — parks the whole roster's actions. */
+  const [removing, setRemoving] = useState(false);
   /** Catalog groups the admin expanded to preview the variants (Task 4) —
    *  starts collapsed, like the roster's group headers. */
   const [expandedPickerGroups, setExpandedPickerGroups] = useState<Set<string>>(
@@ -1774,6 +1893,49 @@ function ProductPicker({
     }
   }
 
+  /** Open the confirm dialog for one product (single-variant row). */
+  function requestRemoveProduct(product: SessionProduct) {
+    setPendingRemove({ label: productLabel(product), items: [product] });
+  }
+
+  /** Open the confirm dialog for a product group — every variant goes with
+   *  it. Variant-level removal is deliberately not offered: a variant is
+   *  hidden, a product is removed. */
+  function requestRemoveGroup(group: ProductGroup<SessionProduct>) {
+    setPendingRemove({
+      label: group.productName,
+      items: [...group.variants],
+    });
+  }
+
+  /**
+   * Confirm-dialog delete: reuse the roster's per-item DELETE (the same call
+   * the picker's un-add makes), one aggregate toast for the batch. A 401 in
+   * any request signs the admin out, and the caller stays silent because
+   * `remove()` already routed it through the expiry hook.
+   */
+  async function confirmRemove() {
+    if (!pendingRemove || removing) return;
+    setRemoving(true);
+    try {
+      const results = await Promise.all(
+        pendingRemove.items.map((p) => remove(p.itemId)),
+      );
+      if (expiredRef.current) return;
+      const removed = results.filter((r) => r.ok).length;
+      if (removed === results.length) {
+        toast.success(`${removed} produk dihapus.`);
+      } else {
+        toast.error(
+          `${results.length - removed} produk gagal dihapus — coba lagi.`,
+        );
+      }
+      setPendingRemove(null);
+    } finally {
+      setRemoving(false);
+    }
+  }
+
   function openPicker() {
     setPickerOpen(true);
   }
@@ -2042,6 +2204,34 @@ function ProductPicker({
         </Dialog>
       )}
 
+      <AlertDialog
+        open={pendingRemove !== null}
+        onOpenChange={(open) => {
+          if (!open && !removing) setPendingRemove(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Hapus produk dari sesi?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {pendingRemove
+                ? `${pendingRemove.items.length > 1 ? `${pendingRemove.items.length} varian ` : ""}"${pendingRemove.label}" akan dihapus dari daftar sesi ini. Tindakan ini tidak bisa dibatalkan.`
+                : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={removing}>Batal</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              isLoading={removing}
+              onClick={confirmRemove}
+            >
+              Hapus
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <Panel
         title="Roster Produk"
         count={`${groups.length} produk · ${products.length} varian`}
@@ -2069,6 +2259,9 @@ function ProductPicker({
                     </th>
                     <th scope="col" className="px-3 py-3">
                       Kategori
+                    </th>
+                    <th scope="col" className="px-3 py-3">
+                      Tipe
                     </th>
                     <th scope="col" className="px-3 py-3">
                       Stok Jubelio
@@ -2103,12 +2296,14 @@ function ProductPicker({
                           key={v.itemId}
                           product={v}
                           canEdit={canEdit}
+                          canDelete={canDelete}
                           options={categories}
                           draft={drafts.get(v.itemId) ?? defaultDraft(v)}
                           onDraftChange={updateDraft}
                           onToggleHidden={toggleHidden}
+                          onRemove={() => requestRemoveProduct(v)}
                           busy={busyItem === v.itemId || savingAll}
-                          anyBusy={busyItem !== null || savingAll}
+                          anyBusy={busyItem !== null || savingAll || removing}
                           dirty={dirtyIds.has(v.itemId)}
                           failed={failedItems.has(v.itemId)}
                           multiVariant={false}
@@ -2124,10 +2319,12 @@ function ProductPicker({
                         <RosterGroupHeaderRow
                           group={group}
                           canEdit={canEdit}
+                          canDelete={canDelete}
                           options={categories}
                           drafts={drafts}
                           onDraftChange={updateDraft}
-                          busy={busyItem !== null || savingAll}
+                          onRemove={() => requestRemoveGroup(group)}
+                          busy={busyItem !== null || savingAll || removing}
                           expanded={expanded}
                           onToggleCollapsed={() =>
                             toggleCollapse(group.key, expanded)
@@ -2139,12 +2336,15 @@ function ProductPicker({
                               key={v.itemId}
                               product={v}
                               canEdit={canEdit}
+                              canDelete={false}
                               options={categories}
                               draft={drafts.get(v.itemId) ?? defaultDraft(v)}
                               onDraftChange={updateDraft}
                               onToggleHidden={toggleHidden}
                               busy={busyItem === v.itemId || savingAll}
-                              anyBusy={busyItem !== null || savingAll}
+                              anyBusy={
+                                busyItem !== null || savingAll || removing
+                              }
                               dirty={dirtyIds.has(v.itemId)}
                               failed={failedItems.has(v.itemId)}
                               multiVariant
@@ -2167,12 +2367,14 @@ function ProductPicker({
                       key={v.itemId}
                       product={v}
                       canEdit={canEdit}
+                      canDelete={canDelete}
                       options={categories}
                       draft={drafts.get(v.itemId) ?? defaultDraft(v)}
                       onDraftChange={updateDraft}
                       onToggleHidden={toggleHidden}
+                      onRemove={() => requestRemoveProduct(v)}
                       busy={busyItem === v.itemId || savingAll}
-                      anyBusy={busyItem !== null || savingAll}
+                      anyBusy={busyItem !== null || savingAll || removing}
                       dirty={dirtyIds.has(v.itemId)}
                       failed={failedItems.has(v.itemId)}
                       multiVariant={false}
@@ -2188,10 +2390,12 @@ function ProductPicker({
                     <RosterGroupHeaderCard
                       group={group}
                       canEdit={canEdit}
+                      canDelete={canDelete}
                       options={categories}
                       drafts={drafts}
                       onDraftChange={updateDraft}
-                      busy={busyItem !== null || savingAll}
+                      onRemove={() => requestRemoveGroup(group)}
+                      busy={busyItem !== null || savingAll || removing}
                       expanded={expanded}
                       onToggleCollapsed={() =>
                         toggleCollapse(group.key, expanded)
@@ -2204,12 +2408,13 @@ function ProductPicker({
                             key={v.itemId}
                             product={v}
                             canEdit={canEdit}
+                            canDelete={false}
                             options={categories}
                             draft={drafts.get(v.itemId) ?? defaultDraft(v)}
                             onDraftChange={updateDraft}
                             onToggleHidden={toggleHidden}
                             busy={busyItem === v.itemId || savingAll}
-                            anyBusy={busyItem !== null || savingAll}
+                            anyBusy={busyItem !== null || savingAll || removing}
                             dirty={dirtyIds.has(v.itemId)}
                             failed={failedItems.has(v.itemId)}
                             multiVariant
