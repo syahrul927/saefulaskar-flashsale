@@ -60,6 +60,8 @@ describe("toPickerRows", () => {
         minOrder: 1,
         stock: null,
         image: null,
+        itemGroupId: 1868,
+        productName: "Kuangyu Dream - SLA",
       },
     ]);
   });
@@ -94,6 +96,8 @@ describe("toPickerRows", () => {
       minOrder: 1,
       stock: null,
       image: null,
+      itemGroupId: null,
+      productName: "Kuangyu Dream - SLA",
     };
     expect(toPickerRows({ data: [mastersItem({ variants: "[]" })] })[0]).toEqual(
       fallback,
@@ -145,6 +149,24 @@ describe("toPickerRows", () => {
     // Per-variant price wins: one item-level default must not flatten
     // different SKU prices into one number.
     expect(rows.map((r) => r.price)).toEqual([3700000, 3900000]);
+  });
+
+  it("carries the item-level group id and product name onto every variant row", () => {
+    const item = mastersItem({
+      variants: JSON.stringify([
+        { item_id: 11, item_code: "VAR-RED", item_name: "Kuangyu Dream - Red" },
+        { item_id: 12, item_code: "VAR-BLU", item_name: "Kuangyu Dream - Blue" },
+      ]),
+    });
+    expect(toPickerRows({ data: [item] })).toMatchObject([
+      { itemId: 11, itemGroupName: "Kuangyu Dream - Red", itemGroupId: 1868, productName: "Kuangyu Dream - SLA" },
+      { itemId: 12, itemGroupName: "Kuangyu Dream - Blue", itemGroupId: 1868, productName: "Kuangyu Dream - SLA" },
+    ]);
+  });
+
+  it("junk/absent variants yield the fallback row with NO group id (picker never groups itemId 0)", () => {
+    const row = toPickerRows({ data: [mastersItem({ variants: "junk" })] })[0];
+    expect(row).toMatchObject({ itemId: 0, itemGroupId: null, productName: "Kuangyu Dream - SLA" });
   });
 
   it("falls back to the item name and item price when a variant omits them", () => {

@@ -4,6 +4,7 @@ import type { Metadata } from "next";
 import { db } from "@/server/db";
 import { sessionProducts } from "@/server/db/schema";
 import { getPrimaryActiveSession } from "@/server/session-query";
+import { groupByProduct } from "@/server/product-groups";
 import { StorefrontView } from "@/app/_components/storefront-view";
 import type { StorefrontProduct } from "@/app/_components/product-card";
 
@@ -53,6 +54,8 @@ export default async function HomePage() {
     itemId: row.itemId,
     skuCode: row.skuCode,
     itemGroupName: row.itemGroupName,
+    itemGroupId: row.itemGroupId,
+    productName: row.productName,
     originalPrice: row.originalPrice,
     sessionQuota: row.sessionQuota,
     claimed: row.claimed,
@@ -64,6 +67,11 @@ export default async function HomePage() {
     type: row.type,
   }));
 
+  // Task 6: one card per product group — variants sharing a Jubelio group id
+  // collapse under a single card (legacy rows stay their own single-variant
+  // group); the grid inside StorefrontView maps these groups.
+  const groups = groupByProduct(products);
+
   return (
     <StorefrontView
       session={{
@@ -74,7 +82,7 @@ export default async function HomePage() {
         endTime: active.endTime?.toISOString() ?? null,
         status: active.status,
       }}
-      products={products}
+      groups={groups}
     />
   );
 }

@@ -58,6 +58,8 @@ function pickerRow(itemId: number): PickerRow {
     minOrder: 1,
     stock: null,
     image: null,
+    itemGroupId: null,
+    productName: "Kuangyu Dream - SLA",
   };
 }
 

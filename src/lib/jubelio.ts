@@ -107,6 +107,10 @@ export type PickerRow = {
   stock: number | null;
   /** v2 `thumbnail` URL, merged server-side; `null` → letter tile. */
   image: string | null;
+  /** Masters `item_group_id`; `null` on fallback rows. */
+  itemGroupId: number | null;
+  /** Masters item-level display name, `""` when absent. */
+  productName: string;
 };
 
 /** One entry of the masters item's `variants` JSON string. */
@@ -120,6 +124,7 @@ type RawVariant = {
 
 type RawMaster = {
   item_name?: unknown;
+  item_group_id?: unknown;
   /** Decimal string ("3700000.0000") in the live payload. */
   sell_price?: unknown;
   /** JSON-encoded string of `RawVariant[]` (may already be an array). */
@@ -190,6 +195,8 @@ export function toPickerRows(raw: unknown): PickerRow[] {
         minOrder: 1,
         stock: null,
         image: null,
+        itemGroupId: null,
+        productName: str(p.item_name) ?? "",
       });
       continue;
     }
@@ -203,6 +210,8 @@ export function toPickerRows(raw: unknown): PickerRow[] {
         minOrder: 1,
         stock: null,
         image: null,
+        itemGroupId: num(p.item_group_id) ?? null,
+        productName: str(p.item_name) ?? "",
       });
     }
   }

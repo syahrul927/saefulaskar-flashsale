@@ -20,6 +20,8 @@ function dbRow(
     sessionId: "11111111-1111-1111-1111-111111111111",
     skuCode: `SKU-${overrides.itemId}`,
     itemGroupName: "Kuangyu Dream - SLA",
+    itemGroupId: null,
+    productName: "Kuangyu Dream - SLA",
     jubelioStock: 3,
     imageUrl: null,
     originalPrice: 3700000,
@@ -108,6 +110,8 @@ describe("rosterProducts", () => {
       itemId: 2685,
       skuCode: "SKU-2685",
       itemGroupName: "Kuangyu Dream - SLA",
+      itemGroupId: null,
+      productName: "Kuangyu Dream - SLA",
       originalPrice: 3700000,
       sessionQuota: 15,
       claimed: 4,
@@ -119,6 +123,14 @@ describe("rosterProducts", () => {
       availableStock: 42,
       image: "u",
     });
+  });
+
+  it("carries group fields through the roster join", () => {
+    const [p] = rosterProducts(
+      [dbRow({ itemId: 11, itemGroupId: 1868, productName: "Kabel" })],
+      null,
+    );
+    expect(p).toMatchObject({ itemGroupId: 1868, productName: "Kabel" });
   });
 
   it("never emits the stale jubelioStock column as availableStock when the map has a DIFFERENT number", () => {
